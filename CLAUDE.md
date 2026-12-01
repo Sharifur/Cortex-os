@@ -53,3 +53,24 @@
 - Product lock helpers + scoping live in `agent.ts` (`resolveActiveProduct`, `scopeEntriesToProduct`, `productPrimaryName`).
 - `documentation` type: `schema.ts` comment, `getAlwaysOnContext` IN list, `buildKbPromptBlock` `## Product Documentation` section (1200 chars/entry, max 12).
 - Sitemap import: `knowledge-base-ingestion.service.ts` `startSitemapJob` defaults `entryType='documentation'`; frontend `KnowledgeBasePage.tsx` shows type selector.
+
+## Sprint 3 — Knowledge base freshness
+**Status:** IN PROGRESS
+**Started:** 2026-11-30
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-012 | Re-crawl a link/PDF import in place | DONE | HIGH | ~30k | Live chat told a taskip.net visitor the Windows app "is still in development" because the KB entry was a frozen snapshot of `/download/`, and re-importing the URL is blocked (`ingestLink` throws ConflictException, sitemap import counts it as skipped). Adds `POST /knowledge-base/ingest/refresh` (`{ id }` or `{ ids }`, max 50, sequential): fetches `sourceUrl` again, updates the parent title/summary, replaces its chunks, keeps entry type, category, priority and agent/site scoping, and re-embeds. Frontend: per-row `RefreshCw` button, "Re-crawl N" bulk action, and a refresh icon on Recent Imports. Shared `fetchUrlSource()` now backs both `ingestLink` and `refreshEntry` so page parsing can't drift. Recent Imports now lists `documentation` imports too (it filtered `type=reference`, so sitemap imports never appeared). |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~30k total
+
+### Notes
+- Refresh pipeline: `apps/api/src/modules/knowledge-base/knowledge-base-ingestion.service.ts` (`refreshEntry`, `fetchUrlSource`).
+- Chunk replacement: `knowledge-base.service.ts` (`deleteChunks`), cache invalidation per removed chunk + parent.
+- Endpoint: `knowledge-base.controller.ts` (`POST ingest/refresh`) — controller-wide `JwtAuthGuard`.
+- Refreshing a chunk id resolves to its parent, so either id works.
+- Entries without `sourceUrl` (manual, uploaded files) are rejected with a clear message — edit or re-import those instead.

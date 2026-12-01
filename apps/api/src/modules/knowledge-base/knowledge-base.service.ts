@@ -457,6 +457,16 @@ export class KnowledgeBaseService {
     return rows.length;
   }
 
+  /** Delete every chunk of a parent doc (used when re-crawling the source). */
+  async deleteChunks(parentDocId: string) {
+    const rows = await this.db.db
+      .delete(knowledgeEntries)
+      .where(eq(knowledgeEntries.parentDocId, parentDocId))
+      .returning();
+    await Promise.all(rows.map((r) => this.invalidateCacheForEntry(r)));
+    return rows.length;
+  }
+
   // ─── Writing Samples ───────────────────────────────────────────────────────
 
   async getWritingSamples(agentKey?: string, siteKey?: string | null): Promise<WritingSample[]> {

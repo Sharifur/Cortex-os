@@ -134,6 +134,30 @@ export class KnowledgeBaseController {
     });
   }
 
+  @Post('ingest/refresh')
+  async refreshFromSource(@Body() body: { id?: string; ids?: string[] }) {
+    const ids = body?.ids?.length ? body.ids : body?.id ? [body.id] : [];
+    if (!ids.length) throw new BadRequestException('id or ids array is required');
+    if (ids.length > 50) throw new BadRequestException('Refresh at most 50 entries at a time');
+
+    const results: Array<{ id: string; ok: boolean; title?: string; chunks?: number; removedChunks?: number; error?: string }> = [];
+    // Sequential on purpose: each refresh re-fetches a page and re-embeds chunks.
+    for (const id of ids) {
+      try {
+        const res = await this.ingestion.refreshEntry(id);
+        results.push({ id, ok: true, title: res.title, chunks: res.chunks, removedChunks: res.removedChunks });
+      } catch (err) {
+        results.push({ id, ok: false, error: (err as Error).message });
+      }
+    }
+
+    return {
+      refreshed: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length,
+      results,
+    };
+  }
+
   @Post('ingest/sitemap')
   async startSitemapJob(@Body() body: {
     url?: string;

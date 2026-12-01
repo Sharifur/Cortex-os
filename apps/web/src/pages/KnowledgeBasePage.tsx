@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, Plus, Trash2, Edit2, X, Upload, Link, ChevronDown, ChevronRight, FileText, Globe, Code, Layers, Loader2, Map as MapIcon } from 'lucide-react';
+import { BookOpen, Plus, Trash2, Edit2, X, Upload, Link, ChevronDown, ChevronRight, FileText, Globe, Code, Layers, Loader2, Map as MapIcon, RefreshCw } from 'lucide-react';
 import { useAuthStore } from '@/stores/authStore';
 import { KbFrameworkContent } from './KbFrameworkPage';
 
@@ -672,6 +672,24 @@ function EntriesTab({ token }: { token: string }) {
     },
   });
 
+  // Re-crawl link imports from their source URL: parent + chunks are replaced in
+  // place, keeping entry type and site scoping.
+  const refreshMut = useMutation({
+    mutationFn: (ids: string[]) =>
+      apiFetch(token, '/knowledge-base/ingest/refresh', { method: 'POST', body: JSON.stringify({ ids }) }),
+    onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['kb-entries'] });
+      qc.invalidateQueries({ queryKey: ['kb-imports'] });
+      if (res?.failed) {
+        const firstFail = res.results?.find((r: any) => !r.ok);
+        alert(`${res.refreshed} refreshed, ${res.failed} failed.\n\n${firstFail?.error ?? 'Open the entry and check its source URL.'}`);
+      }
+    },
+    onError: (err: Error) => alert(err.message || 'Re-crawl failed'),
+  });
+  const isRefreshing = (id: string) =>
+    refreshMut.isPending && Array.isArray(refreshMut.variables) && refreshMut.variables.includes(id);
+
   const toggleSelected = (id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -686,6 +704,10 @@ function EntriesTab({ token }: { token: string }) {
     if (allSelected) setSelected(new Set());
     else setSelected(new Set(visibleSelectableIds));
   };
+  // Only link/PDF imports on this page can be re-crawled, and only parents (not chunks).
+  const selectedRefreshable = (entries as any[])
+    .filter((e) => selected.has(e.id) && !e.parentDocId && !!e.sourceUrl)
+    .map((e) => e.id);
   const siteLabel = (key: string | null | undefined) => {
     if (!key) return null;
     const m = sites.find((s) => s.key === key);
@@ -795,6 +817,16 @@ function EntriesTab({ token }: { token: string }) {
           >
             Clear
           </button>
+          {selectedRefreshable.length > 0 && (
+            <button
+              onClick={() => refreshMut.mutate(selectedRefreshable)}
+              disabled={refreshMut.isPending}
+              className="ml-auto flex items-center gap-1.5 px-3 py-1 text-xs bg-muted text-foreground rounded-md hover:bg-muted/70 disabled:opacity-50"
+              title="Fetch each page again and replace its stored chunks"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshMut.isPending ? 'animate-spin' : ''}`} /> Re-crawl {selectedRefreshable.length}
+            </button>
+          )}
           <button
             onClick={() => {
               if (confirm(`Delete ${selected.size} entries? This cannot be undone.`)) {
@@ -802,7 +834,7 @@ function EntriesTab({ token }: { token: string }) {
               }
             }}
             disabled={bulkDeleteMut.isPending}
-            className="ml-auto flex items-center gap-1.5 px-3 py-1 text-xs bg-red-500/15 text-red-500 rounded-md hover:bg-red-500/25 disabled:opacity-50"
+            className={`${selectedRefreshable.length > 0 ? '' : 'ml-auto '}flex items-center gap-1.5 px-3 py-1 text-xs bg-red-500/15 text-red-500 rounded-md hover:bg-red-500/25 disabled:opacity-50`}
           >
             <Trash2 className="w-3 h-3" /> Delete selected
           </button>
@@ -890,6 +922,16 @@ function EntriesTab({ token }: { token: string }) {
                     </div>
                     <p className="text-xs text-muted-foreground mt-0.5 truncate">{entry.content}</p>
                   </div>
+                  {!entry.parentDocId && entry.sourceUrl && (
+                    <button
+                      onClick={() => refreshMut.mutate([entry.id])}
+                      disabled={refreshMut.isPending}
+                      className="text-muted-foreground hover:text-foreground p-1 disabled:opacity-50"
+                      title="Re-crawl this page and replace its stored content"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing(entry.id) ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
                   {!entry.parentDocId && (
                     <button
                       onClick={() => setModal(entry)}
@@ -1248,14 +1290,34 @@ function ImportTab({ token }: { token: string }) {
 
   const { data: imports = [] } = useQuery<any[]>({
     queryKey: ['kb-imports'],
-    queryFn: () => apiFetch(token, '/knowledge-base/entries?type=reference&limit=200').then((res: { rows: any[] }) =>
-      (res.rows ?? []).filter((r) => r.sourceType !== 'manual' && !r.parentDocId).slice(0, 10),
-    ),
+    queryFn: async () => {
+      // Sitemap imports default to `documentation`, link imports to `reference` —
+      // fetch both so recent imports lists every source, not just links.
+      const [refs, docs] = await Promise.all([
+        apiFetch(token, '/knowledge-base/entries?type=reference&limit=100'),
+        apiFetch(token, '/knowledge-base/entries?type=documentation&limit=100'),
+      ]);
+      return [...(refs.rows ?? []), ...(docs.rows ?? [])]
+        .filter((r) => r.sourceType !== 'manual' && !r.parentDocId)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 10);
+    },
   });
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => apiFetch(token, `/knowledge-base/entries/${id}`, { method: 'DELETE' }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['kb-imports', 'kb-entries'] }),
+  });
+
+  const refreshMut = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(token, '/knowledge-base/ingest/refresh', { method: 'POST', body: JSON.stringify({ ids: [id] }) }),
+    onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['kb-imports'] });
+      qc.invalidateQueries({ queryKey: ['kb-entries'] });
+      if (res?.failed) alert(res.results?.find((r: any) => !r.ok)?.error ?? 'Re-crawl failed');
+    },
+    onError: (err: Error) => alert(err.message || 'Re-crawl failed'),
   });
 
   async function handleFileUpload() {
@@ -1688,6 +1750,16 @@ function ImportTab({ token }: { token: string }) {
                   <p className="text-sm font-medium truncate">{entry.title}</p>
                   {entry.sourceUrl && <p className="text-xs text-muted-foreground truncate">{entry.sourceUrl}</p>}
                 </div>
+                {entry.sourceUrl && (
+                  <button
+                    onClick={() => refreshMut.mutate(entry.id)}
+                    disabled={refreshMut.isPending}
+                    className="text-muted-foreground hover:text-foreground p-1 disabled:opacity-50"
+                    title="Re-crawl this page and replace its stored content"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshMut.isPending && refreshMut.variables === entry.id ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
                 <button onClick={() => deleteMut.mutate(entry.id)} className="text-muted-foreground hover:text-destructive p-1">
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
