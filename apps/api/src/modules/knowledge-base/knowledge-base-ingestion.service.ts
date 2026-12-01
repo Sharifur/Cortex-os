@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { DbService } from '../../db/db.service';
 import { knowledgeEntries } from '../../db/schema';
@@ -119,36 +119,16 @@ export class KnowledgeBaseIngestionService {
       .limit(1);
     if (existing.length) {
       throw new ConflictException(
-        'This URL was already imported. Delete the existing entry first.',
+        'This URL was already imported. Delete the existing entry first, or use "Re-crawl" to refresh it.',
       );
     }
 
-    let responseData: Buffer;
-    let contentType = '';
-
-    try {
-      const axios = (await import('axios')).default;
-      const res = await axios.get(url, {
-        responseType: 'arraybuffer',
-        timeout: 12_000,
-        maxContentLength: 2 * 1024 * 1024,
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; CortexBot/1.0)' },
-      });
-      responseData = Buffer.from(res.data);
-      contentType = (res.headers['content-type'] as string) ?? '';
-    } catch (err: any) {
-      const msg = err?.response
-        ? `Server returned ${err.response.status}`
-        : err?.code === 'ECONNABORTED'
-        ? 'Request timed out — page took too long to respond'
-        : `Could not fetch URL: ${err?.message}`;
-      throw new BadRequestException(msg);
-    }
+    const source = await this.fetchUrlSource(url);
 
     // If server returns a PDF, delegate to file ingestion
-    if (contentType.includes('application/pdf')) {
+    if (source.kind === 'pdf') {
       const hostname = new URL(url).hostname;
-      const result = await this.ingestFile(responseData, `${hostname}.pdf`, 'application/pdf', dto);
+      const result = await this.ingestFile(source.buffer, `${hostname}.pdf`, 'application/pdf', dto);
       // Update parent's sourceUrl
       await this.db.db
         .update(knowledgeEntries)
@@ -157,26 +137,8 @@ export class KnowledgeBaseIngestionService {
       return result;
     }
 
-    // Parse HTML
-    const html = responseData.toString('utf-8');
-    const $ = cheerio.load(html);
-    $('script, style, nav, footer, header, aside, noscript').remove();
-
-    let text =
-      $('article').text() ||
-      $('main').text() ||
-      $('[role="main"]').text() ||
-      $('body').text();
-
-    text = text.replace(/\s+/g, ' ').trim();
-
-    if (text.length < 100) {
-      throw new BadRequestException(
-        'Page appears JS-rendered or empty — try copy-pasting the content manually',
-      );
-    }
-
-    const pageTitle = $('title').text().trim() || new URL(url).hostname;
+    const text = source.text;
+    const pageTitle = source.title;
     const chunks = chunkText(text, CHUNK_MAX_CHARS);
 
     const resolvedEntryType = dto.entryType ?? 'reference';
@@ -208,6 +170,64 @@ export class KnowledgeBaseIngestionService {
     }
 
     return { parentId: parent.id, chunks: chunks.length, totalChars: text.length, title: pageTitle };
+  }
+
+  /**
+   * Re-crawl a link/PDF import in place: fetch the source URL again, update the
+   * parent entry (title + summary) and replace its chunks. Entry metadata
+   * (type, category, agent/site scoping, priority) is preserved, so a refresh
+   * never drops the entry out of the AI's context.
+   *
+   * Pass either a parent entry id or one of its chunk ids.
+   */
+  async refreshEntry(entryId: string) {
+    const entry = await this.kb.getEntry(entryId);
+    if (!entry) throw new NotFoundException('Entry not found');
+
+    const parent = entry.parentDocId ? await this.kb.getEntry(entry.parentDocId) : entry;
+    if (!parent) throw new BadRequestException('Parent entry not found — it may have been deleted');
+    if (!parent.sourceUrl) {
+      throw new BadRequestException(
+        'This entry was not imported from a URL, so there is nothing to re-crawl. Edit it instead.',
+      );
+    }
+
+    const source = await this.fetchUrlSource(parent.sourceUrl);
+    const text = source.kind === 'pdf' ? await this.extractPdf(source.buffer) : source.text;
+    const title = source.kind === 'pdf' ? parent.title : source.title;
+    const chunks = chunkText(text, CHUNK_MAX_CHARS);
+
+    const updated = await this.kb.updateEntry(parent.id, {
+      title,
+      content: text.slice(0, 200) + (text.length > 200 ? '…' : ''),
+    });
+    if (!updated) throw new BadRequestException('Could not update the parent entry');
+
+    const removedChunks = await this.kb.deleteChunks(parent.id);
+
+    for (let i = 0; i < chunks.length; i++) {
+      await this.kb.createEntry({
+        title: `${title} [part ${i + 1}]`,
+        content: chunks[i],
+        category: parent.category,
+        entryType: parent.entryType,
+        priority: parent.priority,
+        agentKeys: parent.agentKeys ?? undefined,
+        siteKeys: parent.siteKeys,
+        excludedSiteKeys: parent.excludedSiteKeys,
+        sourceType: parent.sourceType,
+        sourceUrl: parent.sourceUrl,
+        parentDocId: parent.id,
+      });
+    }
+
+    return {
+      id: parent.id,
+      title,
+      chunks: chunks.length,
+      removedChunks,
+      totalChars: text.length,
+    };
   }
 
   // ─── Sitemap: background job ───────────────────────────────────────────────
@@ -350,6 +370,68 @@ export class KnowledgeBaseIngestionService {
   }
 
   // ─── Private extractors ────────────────────────────────────────────────────
+
+  /**
+   * Fetch a URL once and return either parsed readable HTML text or the raw PDF
+   * buffer. Shared by link import and re-crawl so both read pages identically.
+   */
+  private async fetchUrlSource(
+    url: string,
+  ): Promise<{ kind: 'html'; title: string; text: string } | { kind: 'pdf'; buffer: Buffer }> {
+    let responseData: Buffer;
+    let contentType = '';
+
+    try {
+      const axios = (await import('axios')).default;
+      const res = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 12_000,
+        maxContentLength: 2 * 1024 * 1024,
+        // Re-crawls must see the current page, not a CDN copy of the old one.
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; CortexBot/1.0)',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
+      });
+      responseData = Buffer.from(res.data);
+      contentType = (res.headers['content-type'] as string) ?? '';
+    } catch (err: any) {
+      const msg = err?.response
+        ? `Server returned ${err.response.status}`
+        : err?.code === 'ECONNABORTED'
+        ? 'Request timed out — page took too long to respond'
+        : `Could not fetch URL: ${err?.message}`;
+      throw new BadRequestException(msg);
+    }
+
+    if (contentType.includes('application/pdf')) {
+      return { kind: 'pdf', buffer: responseData };
+    }
+
+    // Parse HTML
+    const html = responseData.toString('utf-8');
+    const $ = cheerio.load(html);
+    $('script, style, nav, footer, header, aside, noscript').remove();
+
+    const text = (
+      $('article').text() ||
+      $('main').text() ||
+      $('[role="main"]').text() ||
+      $('body').text()
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (text.length < 100) {
+      throw new BadRequestException(
+        'Page appears JS-rendered or empty — try copy-pasting the content manually',
+      );
+    }
+
+    const title = $('title').text().trim() || new URL(url).hostname;
+    return { kind: 'html', title, text };
+  }
 
   private async extractPdf(buf: Buffer): Promise<string> {
     try {
