@@ -96,3 +96,25 @@
 - Grounding: `groundingCheck` receives `groundingExtras` (live pricing + contact) so `wa.me` is treated as known.
 - Widget linkifies the bare `https://wa.me/...` URL into a tappable link (`apps/web/widget/ui.ts`).
 
+## Sprint 5 — Live pricing accuracy
+**Status:** COMPLETE
+**Started:** 2026-12-02
+**Closed:** 2026-12-02
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-014 | Live pricing extractor reads modern price cards | DONE | HIGH | ~45k | A visitor was quoted the Xilancer **web** price as "$282 Complete Package" and told "No promotions running right now", while the live page read Regular $59 / Everything Bundle $99 (was $282, 66% off) / Exclusive $299 (was $500, 40% off). Root cause: `extractPricingFacts` only recognised cards with `<h1-h4>` headings and a price in one text node. The real cards use a `<p>` label, price in a separate `<span>` (`$<!-- -->99`), a `line-through` "was" price and a "% OFF" badge, so the extractor returned hero paragraphs and testimonial text — the model then fell back to stale KB prices and denied the promo. Fix: new price-card pass that climbs from each purchase CTA (`checkout`/`codecanyon`/`buy`/button) to the smallest price container, walks its text pieces, and reads current price (the one next to "one-time"/"/month"), struck "was" price, % off or "SAVE $x" badge and the plan label — emitting e.g. `Everything Bundle: $99 one-time (was $282, 66% off)`. Legacy passes are demoted to short supporting lines (max 2) once cards are found. Also: FAQ "…?: $99" rows are no longer plans, offers must be promo-shaped (`% off`, uppercase code, Black Friday + figure) so feature copy stops posing as a promo, and dead 404 pricing URLs now yield `null` instead of junk. Prompt pricing rules now state the current price wins over a struck price and that a listed promo is live. Verified against five xgenious product pages (Xilancer, SafeCart, Qixer, Prohandy, ListOcean). |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~45k total
+
+### Notes
+- Extraction: `apps/api/src/modules/agents/livechat/livechat-pricing.service.ts` (`extractPricingFacts`, `isStruck`, `PROMO_*`/`isPromoShaped`).
+- Prompt rules: `apps/api/src/modules/agents/livechat/agent.ts` (`pagePricingBlock`).
+- Cache: 48h fresh window, stale-while-revalidate, 7-day Redis TTL — hit **Refresh pricing** on the site to purge an old snapshot immediately.
+- Still requires the KB product entry to be corrected (it holds the old $282): re-crawl it from Knowledge Base or edit the price line.
+
+
