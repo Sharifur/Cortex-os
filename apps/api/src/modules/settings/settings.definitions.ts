@@ -397,6 +397,13 @@ export const SETTING_DEFINITIONS: Record<string, SettingDefinition> = {
     group: 'general',
     defaultValue: '500',
   },
+  livechat_custom_work_whatsapp: {
+    label: 'Live Chat — Customisation WhatsApp number',
+    description: 'WhatsApp number the AI hands to visitors who ask about customisation, custom development, modifications or new features. Include the country code (e.g. +8801811666560). A click-to-chat wa.me link is generated automatically.',
+    isSecret: false,
+    group: 'general',
+    defaultValue: '+8801811666560',
+  },
   livechat_business_hours: {
     label: 'Live Chat — Business Hours',
     description: 'JSON: { enabled, timezone, start ("HH:MM"), end ("HH:MM"), days ([0-6], 0=Sun), message }. When enabled and a visitor\'s first message in a session lands outside these hours, the chat gets a one-time note that a human reply may be delayed. The AI still answers normally.',

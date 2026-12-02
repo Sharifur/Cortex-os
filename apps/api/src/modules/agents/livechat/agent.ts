@@ -45,6 +45,45 @@ const FALLBACK_REPLY = 'Let me get someone from the team to help with that — t
 const APOLOGY_REPLY = 'I ran into an issue processing that — please try asking again in a moment.';
 const DEFAULT_AFTER_HOURS_NOTICE = "Heads up — it's outside our business hours right now, so a human reply may take a little longer. I can still help in the meantime!";
 
+/**
+ * Customisation / custom-development asks are a human handoff: the team scopes
+ * and quotes them on WhatsApp. The number is operator-configurable in
+ * Settings → General (`livechat_custom_work_whatsapp`); this constant is both
+ * the seed default and the fallback when that setting is blank.
+ */
+const DEFAULT_CUSTOM_WORK_WHATSAPP = '+8801811666560';
+
+/**
+ * Anything that reads as "I want customisation / custom development work".
+ * Deliberately broad — a bare "Customisation" (what most visitors actually
+ * type) has to match, and the handoff is harmless even when the visitor is
+ * asking about product-level customisation options.
+ */
+const CUSTOM_WORK_PATTERN = new RegExp(
+  [
+    // customise, customised, customisation, customization(s), customiser …
+    String.raw`customi[sz](?:e|es|ed|ing|ation|ations|er|ers)`,
+    String.raw`bespoke`,
+    // "custom work", "custom build", "custom feature", "custom module" …
+    String.raw`custom[\s-]+(?:work|build|development|dev|feature|features|change|changes|modification|modifications|module|modules|add-?ons?|integrations?|plugin|plugins|theme|code|coding|job|project)`,
+    String.raw`(?:modify|modifying|extend|extending|tailor|tailoring|adapt|adapting)\s+(?:the|our|this)\s+(?:product|theme|plugin|app|application|template|site|website|script|dashboard)`,
+    String.raw`(?:product|theme|plugin|app|template|site|website)\s+(?:customi[sz]ed|modified|extended|rebranded)`,
+    String.raw`white[\s-]?label(?:l?ing)?|rebrand(?:ing)?`,
+    String.raw`add(?:ing)?\s+(?:a\s+|some\s+)?new\s+(?:feature|features|module|functionality|add-?on)`,
+  ].join('|'),
+  'i',
+);
+
+function isCustomWorkRequest(text: string): boolean {
+  return CUSTOM_WORK_PATTERN.test(text);
+}
+
+/** `https://wa.me/<digits>` for a dialable number, or null when it is unusable. */
+function whatsAppLink(number: string | null | undefined): string | null {
+  const digits = (number ?? '').replace(/[^\d]/g, '');
+  return digits.length >= 8 ? `https://wa.me/${digits}` : null;
+}
+
 interface BusinessHoursConfig {
   enabled: boolean;
   timezone: string;
@@ -463,7 +502,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `${priorContext} ${safeVisitorMessage}`.trim().slice(0, 600)
       : safeVisitorMessage;
 
-    const [alwaysOn, samples, blocklist, rejections, references, recentMessages, recentPageviews, visitor, intentResult] = await Promise.all([
+    const [alwaysOn, samples, blocklist, rejections, references, recentMessages, recentPageviews, visitor, intentResult, customWorkWhatsappRaw] = await Promise.all([
       this.kb.getAlwaysOnContext(this.key, siteKey),
       this.kb.getWritingSamples(this.key, siteKey),
       this.kb.getBlocklistRules(this.key, siteKey),
@@ -476,7 +515,27 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       this.livechat.getRecentPageviews(session.visitorPk, 5),
       this.livechat.getVisitor(session.visitorPk),
       this.intent.classify(safeVisitorMessage, intentThread).catch(() => ({ intent: 'new_question' as VisitorIntent, sentiment: 0 })),
+      this.settings.getDecrypted('livechat_custom_work_whatsapp').catch(() => null),
     ]);
+
+    // Customisation handoff target (Settings → General). A blank value falls
+    // back to the built-in default so the agent never loses the contact path.
+    const customWorkWhatsapp = (customWorkWhatsappRaw ?? '').trim() || DEFAULT_CUSTOM_WORK_WHATSAPP;
+    const customWorkLink = whatsAppLink(customWorkWhatsapp);
+    const customWorkContact = customWorkLink ? `${customWorkWhatsapp} (${customWorkLink})` : customWorkWhatsapp;
+    const customWorkDigits = customWorkWhatsapp.replace(/[^\d]/g, '');
+    // Current message OR the recent thread — a follow-up like "how much for
+    // that?" belongs to the same customisation request.
+    const customWorkRequest = isCustomWorkRequest(safeVisitorMessage) || isCustomWorkRequest(priorContext);
+    // Don't keep repeating the number once it has been handed over in this
+    // thread (newest-first list, so only the recent tail matters).
+    const customWorkAlreadyGiven = customWorkDigits.length >= 8 && recentMessages
+      .slice(0, 8)
+      .filter((m) => m.role === 'agent' || m.role === 'operator')
+      .some((m) => {
+        const text = String(m.content ?? '');
+        return text.replace(/[\s\-().]/g, '').includes(customWorkDigits) || /wa\.me\//i.test(text);
+      });
 
     // Run escalation rules BEFORE the LLM. If a trigger fires, post the
     // human-handoff fallback and skip the model entirely — saves tokens and
@@ -491,7 +550,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     }).catch(() => null);
     if (escalation) {
       this.logger.log(`Escalating session ${input.sessionId}: ${escalation.reason}`);
-      const r = await this.postFallback(input.sessionId);
+      const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);
       void finalizeRun(r);
       return r;
     }
@@ -508,7 +567,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     if (!hasAlwaysOnKnowledge && references.length === 0 && !productContext && isSubstantiveQuestion) {
       this.logger.log(`session ${input.sessionId}: no KB coverage (intent: ${intentResult.intent}) — escalating`);
       void this.livechat.saveKbGap({ siteKey: siteKey ?? 'unknown', visitorQuestion: safeVisitorMessage, escalationReason: 'no_references', sessionId: input.sessionId }).catch(() => undefined);
-      const r = await this.postFallback(input.sessionId);
+      const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);
       void finalizeRun(r);
       return r;
     }
@@ -590,7 +649,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
         } else {
           this.logger.log(`session ${input.sessionId}: pricing query — no live, KB or page pricing — escalating`);
           void this.livechat.saveKbGap({ siteKey: siteKey ?? 'unknown', visitorQuestion: safeVisitorMessage, escalationReason: 'no_pricing_info', sessionId: input.sessionId }).catch(() => undefined);
-          const r = await this.postFallback(input.sessionId);
+          const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);
           void finalizeRun(r);
           return r;
         }
@@ -652,6 +711,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       `- If you don't have enough information to answer an on-topic question, say "I don't have that detail right now — our team will follow up." Do NOT make up or guess facts not present in the Knowledge Base below.`,
       `- If you have partial information about a topic, share what you do know and flag the gap: "I know X, but I'm not sure about Y — our team can confirm."`,
       `- Custom project pricing: never invent a price range or estimate for a custom build. Quote only published starting prices from the Knowledge Base, state that the final quote depends on scope, and point to the sales/contact path (book a call or email).`,
+      `- Customisation handoff (mandatory): when the visitor mentions customisation, customisation options, custom development, modifications, extensions, integrations, rebranding, white-labelling, or adding new features to our product, tell them custom work is arranged with our team on WhatsApp at ${customWorkWhatsapp}${customWorkLink ? ` (${customWorkLink})` : ''} and ask them to send the requirements there. Give that WhatsApp contact inside the reply itself. Never scope the work, quote a price for it, promise a timeline, or say "I'll point you to the right place" / "our team will get back to you" without the WhatsApp contact in the same reply.`,
       // Only a multi-product catalog needs the "which product?" clarification.
       // Single-product sites (the common case) must answer directly instead of
       // asking the visitor to name the product they are already looking at.
@@ -711,7 +771,14 @@ export class LivechatAgent implements IAgent, OnModuleInit {
         ? `\n\n## Page Context Pin\nThe visitor is currently viewing: "${currentTitle.slice(0, 120)}"\nFocus your reply on the product or topic shown on this page. Do not introduce or describe unrelated products unless the visitor explicitly asks.\n`
         : '');
 
-    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + pagePricingBlock + kbBlock + visitorBlock + intentBlock;
+    // Customisation handoff for THIS turn. Injected regardless of the prompt
+    // template in play (operators can replace the default system prompt), and
+    // placed after the operator topic rules so the WhatsApp contact always wins.
+    const customWorkBlock = customWorkRequest
+      ? `\n\n## Customisation Handoff (this turn)\nThe visitor raised customisation / custom development. Your reply must include our WhatsApp contact: ${customWorkContact}. Ask them to send the details there. In one sentence you may say what our customisation service covers; do not scope the work, quote a price, promise a timeline, or gather requirements here.\n`
+      : '';
+
+    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + kbBlock + visitorBlock + intentBlock;
 
     // Per-site LLM override beats the agent-level config.
     const baseLlmOpts = agentLlmOpts(config);
@@ -782,19 +849,23 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     const violation = blocklist.find((p) => draft.toLowerCase().includes(p.toLowerCase()));
     if (violation) {
       this.logger.warn(`Live chat blocklist hit: "${violation}" — escalating to needs_human`);
-      const r = await this.postFallback(input.sessionId);
+      const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);
       void finalizeRun(r);
       return r;
     }
 
     // Post-draft grounding check: verify the draft doesn't contain specific facts
     // not found in the KB entries. Catches hallucinations on sparse-coverage topics.
+    // The WhatsApp handoff contact is operator configuration rather than KB
+    // content, so pass it through as verifiable context — otherwise the
+    // grounding check would flag the very link the customisation rule requires.
+    const groundingExtras = [livePricingText, customWorkContact].filter(Boolean).join('\n');
     const groundingResult = await this.groundingCheck(
       draft,
       references,
       alwaysOn.filter((e) => ['product', 'service', 'offer', 'fact', 'documentation'].includes(e.entryType)),
       session.currentPageUrl,
-      livePricingText,
+      groundingExtras,
     ).catch(() => ({ grounded: true as const }));
     if (!groundingResult.grounded) {
       // Don't hand the whole conversation to a human just because one draft
@@ -811,6 +882,18 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     if (disclosureReplacement) {
       this.logger.warn(`session ${input.sessionId}: AI disclosure detected in draft — replaced with safe deflection`);
       draft = disclosureReplacement;
+    }
+
+    // Customisation handoff backstop: when the visitor raised custom work, the
+    // final reply must carry the WhatsApp contact. A custom prompt template, a
+    // weak model turn or the self-critique rewrite can drop it, so enforce it
+    // deterministically instead of trusting the prompt.
+    if (customWorkRequest && !customWorkAlreadyGiven) {
+      const withContact = this.ensureCustomWorkContact(draft, customWorkContact);
+      if (withContact !== draft) {
+        this.logger.log(`session ${input.sessionId}: appended customisation WhatsApp handoff`);
+        draft = withContact;
+      }
     }
 
     const kbSources = [
@@ -934,25 +1017,31 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     return { ok: true, status: 'replied', agentMessageId: msg.id, reply: APOLOGY_REPLY };
   }
 
-  private async postFallback(sessionId: string): Promise<HandleVisitorMessageResult> {
+  private async postFallback(sessionId: string, customWorkContact?: string): Promise<HandleVisitorMessageResult> {
+    // A visitor who asked about custom work still gets the WhatsApp handoff in
+    // the fallback — the escalation paths skip the LLM, so the prompt rule can't
+    // carry it.
+    const content = customWorkContact
+      ? `${FALLBACK_REPLY} Custom work is handled by our team on WhatsApp: ${customWorkContact}.`
+      : FALLBACK_REPLY;
     await this.livechat.setSessionStatus(sessionId, 'needs_human');
     const msg = await this.livechat.appendMessage({
       sessionId,
       role: 'agent',
-      content: FALLBACK_REPLY,
+      content,
     });
     this.stream.publish(sessionId, {
       type: 'message',
       sessionId,
       role: 'agent',
-      content: FALLBACK_REPLY,
+      content,
       messageId: msg.id,
       createdAt: msg.createdAt.toISOString(),
     });
     this.stream.publish(sessionId, { type: 'session_status', sessionId, status: 'needs_human' });
     this.stream.publishToOperators({ type: 'session_upserted', sessionId });
     void this.afterEscalation(sessionId, msg.id);
-    return { ok: true, status: 'fallback_needs_human', agentMessageId: msg.id, reply: FALLBACK_REPLY };
+    return { ok: true, status: 'fallback_needs_human', agentMessageId: msg.id, reply: content };
   }
 
   private async afterEscalation(sessionId: string, fallbackMessageId: string): Promise<void> {
@@ -1151,6 +1240,21 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       return deflect;
     }
     return null;
+  }
+
+  /**
+   * Guarantee the customisation WhatsApp handoff is in the reply. Returns the
+   * draft untouched when the contact (number or wa.me link) is already there.
+   */
+  private ensureCustomWorkContact(reply: string, contact: string): string {
+    // First long digit run in the contact is the phone number; the wa.me link
+    // repeats it, so comparing against the whole string never matches.
+    const digits = contact.match(/\d{8,}/)?.[0] ?? '';
+    const flattened = reply.replace(/[\s\-().]/g, '');
+    if ((digits && flattened.includes(digits)) || /wa\.me\//i.test(reply)) return reply;
+    const line = `For customisation work, message our team on WhatsApp: ${contact}`;
+    const trimmed = reply.trim();
+    return trimmed ? `${trimmed} ${line}` : line;
   }
 
   private async selfCritique(draft: string, visitorMessage: string, voiceProfile?: string, blocklist?: string[]): Promise<string> {
