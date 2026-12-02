@@ -74,3 +74,25 @@
 - Endpoint: `knowledge-base.controller.ts` (`POST ingest/refresh`) — controller-wide `JwtAuthGuard`.
 - Refreshing a chunk id resolves to its parent, so either id works.
 - Entries without `sourceUrl` (manual, uploaded files) are rejected with a clear message — edit or re-import those instead.
+
+## Sprint 4 — Live chat sales handoffs
+**Status:** COMPLETE
+**Started:** 2026-12-02
+**Closed:** 2026-12-02
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-013 | Customisation questions hand off to WhatsApp | DONE | HIGH | ~15k | A visitor typed "Customisation" and the bot explained our customisation service but pointed nowhere ("Tell me what you need changed and I'll point you to the right place"). Custom work is a human handoff: the agent must now always give the team's WhatsApp number. Number comes from the new `livechat_custom_work_whatsapp` setting (Settings → General, default `+8801811666560`); a `wa.me` link is derived automatically. Detection is a broad keyword matcher on the current message + recent thread (customisation/custom work/bespoke/modify the product/white label/add a new feature…). Prompt gets a permanent scope rule plus a per-turn "Customisation Handoff" block injected after the operator topic rules, so a custom prompt template can't drop it. Deterministic backstop appends the contact if the final draft (post-critique) lacks it, skipping when a recent agent/operator message already gave it. Contact is passed to `groundingCheck` as verifiable context so the URL isn't flagged as an ungrounded claim. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~15k total
+
+### Notes
+- Prompt + backstop: `apps/api/src/modules/agents/livechat/agent.ts` (`CUSTOM_WORK_PATTERN`, `isCustomWorkRequest`, `customWorkBlock`, `ensureCustomWorkContact`).
+- Setting: `apps/api/src/modules/settings/settings.definitions.ts` (`livechat_custom_work_whatsapp`).
+- Grounding: `groundingCheck` receives `groundingExtras` (live pricing + contact) so `wa.me` is treated as known.
+- Widget linkifies the bare `https://wa.me/...` URL into a tappable link (`apps/web/widget/ui.ts`).
+
