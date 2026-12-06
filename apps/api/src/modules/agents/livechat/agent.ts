@@ -13,7 +13,7 @@ import { LivechatRateLimitService } from './livechat-rate-limit.service';
 import { LivechatIntentService, type VisitorIntent } from './livechat-intent.service';
 import { LivechatEscalationService } from './livechat-escalation.service';
 import { LivechatKbGuardrailService } from './livechat-kb-guardrail.service';
-import { LivechatPricingService } from './livechat-pricing.service';
+import { LivechatPricingService, type PricingSnapshot } from './livechat-pricing.service';
 import { PushService } from '../../push/push.service';
 import { SettingsService } from '../../settings/settings.service';
 import type {
@@ -227,6 +227,23 @@ function mentionsName(text: string, name: string): boolean {
   if (!name) return false;
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(^|\\W)${esc}(\\W|$)`, 'i').test(text);
+}
+
+/**
+ * A page that describes one specific thing (a product, a plan) rather than a
+ * site-wide landing page. Used to decide whether it is worth reading pricing off
+ * the visitor's current page; "/" and "/about" never are.
+ */
+function isSpecificPageUrl(url?: string | null): boolean {
+  if (!url) return false;
+  try {
+    const segments = new URL(url).pathname.split('/').filter(Boolean);
+    if (segments.length < 2) return false;
+    const last = segments[segments.length - 1].toLowerCase();
+    return !['about', 'contact', 'blog', 'support', 'terms', 'privacy', 'pricing'].includes(last);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -637,24 +654,46 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     let pagePricingBlock = '';
     let livePricingText: string | null = null;
     if (wantsPricing && site) {
-      const snapshot = await this.pricing
-        .getForSite({ key: site.key, pricingUrl: site.pricingUrl })
-        .catch(() => null);
-      if (snapshot?.text) {
-        livePricingText = snapshot.text;
-        const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(snapshot.fetchedAt)) / 3_600_000));
-        this.logger.log(`session ${input.sessionId}: live pricing cached ${ageHours}h ago${snapshot.stale ? ' (refreshing)' : ''}`);
-        pagePricingBlock = `\n\n## Live Pricing (authoritative — fetched ${ageHours}h ago from ${snapshot.sourceUrl})\n${snapshot.text}\n\nPricing rules:\n- Quote plans and prices exactly as listed above, one-time vs recurring as written.\n- Where a plan shows a "was" price plus a discount (e.g. "Everything Bundle: $99 one-time (was $282, 66% off)"), the CURRENT price is $99. Never quote the struck/was price as the price.\n- This block supersedes any pricing in the Knowledge Base or documentation. If they disagree, these numbers win — never mix an older figure from the KB into a quoted price.\n- If a discount or offer appears above, it is live — say so when the visitor asks about promotions. Only say nothing is on offer when this block lists no discount or offer at all.\n- If a plan or offer is not listed above, say the team can confirm — never guess.`;
-      } else if (isPricingQuery && !hasPricingInKb) {
-        // Legacy fallback: scrape the visitor's current page when the site has
-        // no configured pricing source and the KB has no price data.
-        const pageUrl = session.currentPageUrl;
-        const pagePricing = pageUrl ? await this.pricing.fetchPagePricing(pageUrl) : null;
-        if (pagePricing) {
-          livePricingText = pagePricing;
-          this.logger.log(`session ${input.sessionId}: pricing from page scrape (${pageUrl})`);
-          pagePricingBlock = `\n\n## Live Pricing (from visitor's current page)\n${pagePricing}\nUse this pricing information to answer the visitor's question accurately.`;
-        } else {
+      const pageUrl = session.currentPageUrl;
+      // The product page the visitor is on wins. The site-wide pricing snapshot
+      // is keyed to the SITE, so on a multi-product catalog it frequently holds
+      // a different product's page — a Nexelit visitor asking "Pricing" got a
+      // "we don't have that confirmed" deflection while their own page listed
+      // Regular $39 / Installation $49 / Exclusive $99. Scraping the active
+      // product page (cached per URL) answers the question they actually asked
+      // and can't leak a sibling product's price into the reply (CX-007).
+      let pageSnapshot: PricingSnapshot | null = null;
+      let pageAttempted = false;
+      if (activeProduct && pageUrl) {
+        pageAttempted = true;
+        pageSnapshot = await this.pricing.getForPage(pageUrl).catch(() => null);
+      }
+      // Catalog miss (no product entry matches this page): a deep page still
+      // describes its own prices. Try it before falling back to the site-wide
+      // snapshot, which may belong to a sibling product.
+      if (!pageSnapshot?.text && isPricingQuery && !pageAttempted && isSpecificPageUrl(pageUrl)) {
+        pageAttempted = true;
+        pageSnapshot = await this.pricing.getForPage(pageUrl).catch(() => null);
+      }
+
+      if (pageSnapshot?.text) {
+        livePricingText = pageSnapshot.text;
+        const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(pageSnapshot.fetchedAt)) / 3_600_000));
+        const subject = activeProduct ?? 'the page the visitor is on';
+        this.logger.log(`session ${input.sessionId}: live pricing from ${activeProduct ? `product page "${activeProduct}"` : `current page ${pageUrl}`} (cached ${ageHours}h ago)`);
+        pagePricingBlock = `\n\n## Live Pricing — ${subject} (authoritative — read from the visitor's current page ${ageHours}h ago)\n${pageSnapshot.text}\n\nPricing rules:\n- ${activeProduct ? `The visitor is on the ${activeProduct} page and asked about ${activeProduct}. Quote ${activeProduct}'s` : 'Quote the'} plans and prices exactly as listed above, one-time vs recurring as written.\n- Where a plan shows a "was" price plus a discount, the CURRENT price is the one before it. Never quote the struck/was price as the price.\n- This block supersedes any pricing in the Knowledge Base or documentation. If they disagree, these numbers win — never mix an older figure from the KB into a quoted price.\n- If a discount or offer appears above, it is live — say so when the visitor asks about promotions. Only say nothing is on offer when this block lists no discount or offer at all.\n- If a plan or offer is not listed above, say the team can confirm — never guess.`;
+      } else {
+        const snapshot = await this.pricing
+          .getForSite({ key: site.key, pricingUrl: site.pricingUrl })
+          .catch(() => null);
+        if (snapshot?.text) {
+          livePricingText = snapshot.text;
+          const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(snapshot.fetchedAt)) / 3_600_000));
+          this.logger.log(`session ${input.sessionId}: live pricing cached ${ageHours}h ago${snapshot.stale ? ' (refreshing)' : ''}`);
+          pagePricingBlock = `\n\n## Live Pricing (authoritative — fetched ${ageHours}h ago from ${snapshot.sourceUrl})\n${snapshot.text}\n\nPricing rules:\n- Quote plans and prices exactly as listed above, one-time vs recurring as written.\n- Where a plan shows a "was" price plus a discount (e.g. "Everything Bundle: $99 one-time (was $282, 66% off)"), the CURRENT price is $99. Never quote the struck/was price as the price.\n- This block supersedes any pricing in the Knowledge Base or documentation. If they disagree, these numbers win — never mix an older figure from the KB into a quoted price.\n- If a discount or offer appears above, it is live — say so when the visitor asks about promotions. Only say nothing is on offer when this block lists no discount or offer at all.\n- If a plan or offer is not listed above, say the team can confirm — never guess.`;
+        } else if (isPricingQuery && !hasPricingInKb) {
+          // No configured pricing source, no pricing on the current page and no
+          // price data in the KB — escalate to a human.
           this.logger.log(`session ${input.sessionId}: pricing query — no live, KB or page pricing — escalating`);
           void this.livechat.saveKbGap({ siteKey: siteKey ?? 'unknown', visitorQuestion: safeVisitorMessage, escalationReason: 'no_pricing_info', sessionId: input.sessionId }).catch(() => undefined);
           const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);

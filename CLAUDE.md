@@ -117,6 +117,27 @@
 - Cache: 48h fresh window, stale-while-revalidate, 7-day Redis TTL — hit **Refresh pricing** on the site to purge an old snapshot immediately.
 - Still requires the KB product entry to be corrected (it holds the old $282): re-crawl it from Knowledge Base or edit the price line.
 
+## Sprint 7 — Live chat pricing follows the product page
+**Status:** COMPLETE
+**Started:** 2026-12-06
+**Closed:** 2026-12-06
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-016 | Read pricing from the visitor's product page | DONE | HIGH | ~40k | A Nexelit visitor on `/products/nexelit-…` tapped the built-in "Pricing" quick reply and got the grounded-deflection fallback ("I don't have that detail confirmed in our docs right now") while the page listed Regular $39 / Regular + Installation $49 / Exclusive $99 (was $199). Root cause: the pricing snapshot is keyed to the SITE, so on a multi-product catalog it holds some other product's page, and the page-scrape fallback only ran when the KB had zero prices. `LivechatPricingService.getForPage(url)` now extracts and caches pricing per URL (`livechat:pricing:page:v1:<sha1>`, 48h fresh, stale-while-revalidate, 6s cold budget, `SET NX` lock). The agent prefers it over the site snapshot on a resolved product page (and on any deep page when the catalog misses), which also keeps sibling prices out of the prompt (CX-007). `invalidate()` clears page snapshots too, so "Refresh pricing" still works. Exposed a second bug: marketing pages that embed a live storefront (Nazmart furniture grid, Fundorex dashboard demo) produced "Rattan Chair: $750" plans — cards are now classified plan-shaped vs generic and licence cards win, demo cards only when nothing plan-shaped exists. Verified on all six xgenious product pages. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~40k total
+
+### Notes
+- Page pricing: `apps/api/src/modules/agents/livechat/livechat-pricing.service.ts` (`getForPage`, `pageKey`, `clearPageCache`, `crawl`).
+- Prompt block + source choice: `apps/api/src/modules/agents/livechat/agent.ts` (pricing block around `wantsPricing`, `isSpecificPageUrl` next to `resolveActiveProduct`).
+- Card classification: same service, `PLAN_SIGNAL` + `otherCards` in `extractPricingFacts`.
+- Site snapshot stays as fallback when the page yields nothing; KB pricing is only used when both live sources are empty.
+
 ## Sprint 6 — Prompt-injection hardening
 **Status:** COMPLETE
 **Started:** 2026-12-03
