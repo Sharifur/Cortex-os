@@ -9,6 +9,8 @@ export const PRICING_FRESH_MS = 48 * 60 * 60 * 1000;
 const PRICING_REDIS_TTL_SECONDS = 7 * 24 * 60 * 60;
 const FETCH_TIMEOUT_MS = 12_000;
 const SYNC_FETCH_TIMEOUT_MS = 8_000;
+/** A per-page fetch sits in the visitor's reply path, so it gets a tighter budget. */
+const PAGE_SYNC_FETCH_TIMEOUT_MS = 6_000;
 const FETCH_MAX_BYTES = 3 * 1024 * 1024;
 const MAX_EXTRACT_CHARS = 3_000;
 const MAX_PROMPT_CHARS = 2_000;
@@ -75,8 +77,50 @@ export class LivechatPricingService {
     return `livechat:pricing:v1:${siteKey}`;
   }
 
+  /** Per-page snapshots live in their own namespace, keyed by URL hash. */
+  private pageKey(url: string) {
+    return `livechat:pricing:page:v1:${createHash('sha1').update(url).digest('hex').slice(0, 24)}`;
+  }
+
   private lockKey(siteKey: string) {
     return `livechat:pricing:lock:${siteKey}`;
+  }
+
+  /**
+   * Pricing for ONE page — the product page the visitor is currently on.
+   *
+   * The site-wide snapshot is keyed to the site, so on a multi-product catalog
+   * it is often a completely different product's page: a Nexelit visitor asking
+   * "Pricing" got a "we don't have that confirmed" deflection while Nexelit's
+   * own page listed Regular $39 / Installation $49 / Exclusive $99. The page
+   * the visitor is looking at is the authoritative source for their product.
+   *
+   * Cached per URL (48h fresh, stale-while-revalidate) so a page is fetched
+   * once, not on every pricing turn. Never throws.
+   */
+  async getForPage(url: string | null | undefined): Promise<PricingSnapshot | null> {
+    if (!url) return null;
+    try {
+      this.assertSafeUrl(url);
+    } catch {
+      return null;
+    }
+    const key = this.pageKey(url);
+
+    const cached = await this.read(key);
+    if (cached) {
+      const age = Date.now() - Date.parse(cached.fetchedAt);
+      if (Number.isFinite(age) && age <= PRICING_FRESH_MS) return cached;
+      void this.refreshPageInBackground(url, key);
+      return { ...cached, stale: true };
+    }
+
+    try {
+      return await this.fetchPageAndStore(url, key, PAGE_SYNC_FETCH_TIMEOUT_MS);
+    } catch (err) {
+      this.logger.warn(`pricing page fetch failed for ${url}: ${(err as Error).message}`);
+      return null;
+    }
   }
 
   /** Cached, fresh or stale snapshot for the reply path. Never throws. */
@@ -145,6 +189,20 @@ export class LivechatPricingService {
 
   async invalidate(siteKey: string): Promise<void> {
     await this.redis.del(this.redisKey(siteKey)).catch(() => undefined);
+    // Product-page snapshots are keyed per URL and would otherwise keep serving
+    // an old price for up to 48h. An operator's "Refresh pricing" (and a site
+    // delete) must clear them too, or the manual escape hatch does nothing on
+    // a product page.
+    await this.clearPageCache().catch(() => undefined);
+  }
+
+  private async clearPageCache(): Promise<void> {
+    let cursor = '0';
+    do {
+      const [next, keys] = await this.redis.scan(cursor, 'MATCH', 'livechat:pricing:page:v1:*', 'COUNT', 200);
+      cursor = next;
+      if (keys.length) await this.redis.del(...keys);
+    } while (cursor !== '0');
   }
 
   /** Lock-protected background refresh — no-op when another refresh is running. */
@@ -163,9 +221,9 @@ export class LivechatPricingService {
 
   // ─── Fetch + extract ──────────────────────────────────────────────────────
 
-  private async read(siteKey: string): Promise<PricingSnapshot | null> {
+  private async read(key: string): Promise<PricingSnapshot | null> {
     try {
-      const raw = await this.redis.get(this.redisKey(siteKey));
+      const raw = await this.redis.get(key);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as PricingSnapshot;
       if (!parsed?.text || !parsed?.fetchedAt) return null;
@@ -175,11 +233,50 @@ export class LivechatPricingService {
     }
   }
 
+  private async write(key: string, snapshot: PricingSnapshot): Promise<void> {
+    try {
+      await this.redis.set(key, JSON.stringify(snapshot), 'EX', PRICING_REDIS_TTL_SECONDS);
+    } catch (err) {
+      this.logger.warn(`pricing cache write failed for ${key}: ${(err as Error).message}`);
+    }
+  }
+
   private async fetchAndStore(site: PricingSiteRef, timeoutMs: number): Promise<PricingSnapshot> {
     if (!site.pricingUrl) throw new BadRequestException('No pricing URL configured');
     const urls = this.parseUrls(site.pricingUrl);
     if (!urls.length) throw new BadRequestException('No pricing URL configured');
 
+    const { snapshot, errors } = await this.crawl(urls, timeoutMs);
+    await this.write(this.redisKey(site.key), snapshot);
+    this.logger.log(`pricing refreshed for ${site.key}: ${snapshot.text.length} chars from ${snapshot.sourceUrl}${errors.length ? ` (warnings: ${errors.join('; ')})` : ''}`);
+    return snapshot;
+  }
+
+  /** Fetch + extract one page and cache it under its URL key. */
+  private async fetchPageAndStore(url: string, key: string, timeoutMs: number): Promise<PricingSnapshot> {
+    const { snapshot, errors } = await this.crawl([url], timeoutMs);
+    await this.write(key, snapshot);
+    this.logger.log(`pricing page cached: ${snapshot.text.length} chars from ${url}${errors.length ? ` (warnings: ${errors.join('; ')})` : ''}`);
+    return snapshot;
+  }
+
+  private async refreshPageInBackground(url: string, key: string): Promise<void> {
+    const lock = `livechat:pricing:lock:page:${createHash('sha1').update(url).digest('hex').slice(0, 24)}`;
+    const acquired = await this.redis.set(lock, '1', 'EX', 60, 'NX').catch(() => null);
+    if (!acquired) return;
+    try {
+      await this.fetchPageAndStore(url, key, FETCH_TIMEOUT_MS);
+    } catch (err) {
+      this.logger.warn(`pricing page background refresh failed for ${url}: ${(err as Error).message}`);
+    } finally {
+      await this.redis.del(lock).catch(() => undefined);
+    }
+  }
+
+  private async crawl(
+    urls: string[],
+    timeoutMs: number,
+  ): Promise<{ snapshot: PricingSnapshot; errors: string[] }> {
     const deadline = Date.now() + timeoutMs;
     const texts: string[] = [];
     const errors: string[] = [];
@@ -206,13 +303,7 @@ export class LivechatPricingService {
       fetchedAt: new Date().toISOString(),
       contentHash: createHash('sha256').update(capped).digest('hex').slice(0, 16),
     };
-    try {
-      await this.redis.set(this.redisKey(site.key), JSON.stringify(snapshot), 'EX', PRICING_REDIS_TTL_SECONDS);
-    } catch (err) {
-      this.logger.warn(`pricing cache write failed for ${site.key}: ${(err as Error).message}`);
-    }
-    this.logger.log(`pricing refreshed for ${site.key}: ${capped.length} chars from ${snapshot.sourceUrl}${errors.length ? ` (warnings: ${errors.join('; ')})` : ''}`);
-    return snapshot;
+    return { snapshot, errors };
   }
 
   private parseUrls(raw: string): string[] {
@@ -273,6 +364,8 @@ export class LivechatPricingService {
     const root = scopes.map((s) => $(s).first()).find((el) => el.length) ?? $('body');
 
     const planLines: string[] = [];
+    /** Licence/plan-shaped cards; demo product-grid cards land in `otherCards`. */
+    const otherCards: string[] = [];
     const offerLines: string[] = [];
 
     // Add a line, dropping duplicates and lines already covered by another line
@@ -284,6 +377,9 @@ export class LivechatPricingService {
       if (list.some((l) => l.includes(clean) || clean.includes(l))) return;
       list.push(clean.slice(0, limit));
     };
+
+    /** A card talking about licensing/plans rather than a demo storefront grid. */
+    const PLAN_SIGNAL = /(?:licen[cs]e|bundle|\bpack\b|\bplan\b|\btier\b|subscription|membership|one[- ]time|\/\s*(?:mo|month|yr|year)\b|per\s+(?:month|year)|\b(?:monthly|yearly|annual|annually)\b)/i;
 
     // 1) Price cards. Modern pricing sections use a <p> for the plan name, a
     //    dedicated <span> for the price, a struck-through "was" price and a
@@ -382,13 +478,14 @@ export class LivechatPricingService {
 
         // Plan name: the nearest short, number-free label before the price.
         // Ribbons ("BEST VALUE") and CTAs ("Explore Demo") sit in the same card,
-        // so both are skipped.
+        // so both are skipped. The lookahead keeps real tier names that merely
+        // start like a CTA — "Starter" must not be read as the verb "start".
         const isNameish = (t: string) =>
           t.length <= 48 &&
           !/\d/.test(t) &&
           !/\?/.test(t) &&
           !/^(?:one[- ]time|\/\s*(?:mo|month|year))/i.test(t) &&
-          !/^(?:explore|live demo|demo|buy|get|start|see|view|learn|preview|download|try|check|included|what you|add to cart)/i.test(t) &&
+          !/^(?:explore|live demo|demo|buy|get|start|see|view|learn|preview|download|try|check|included|what you|add to cart)(?=\s|$)/i.test(t) &&
           !/^[$€£]/.test(t);
         let planName: string | null = null;
         let nameFallback: string | null = null;
@@ -414,8 +511,19 @@ export class LivechatPricingService {
           bits.push(off ? `(was ${was}, ${off}% off)` : save && save !== now ? `(was ${was}, save ${save})` : `(was ${was})`);
         } else if (off) bits.push(`(${off}% off)`);
         else if (save && save !== now) bits.push(`(save ${save})`);
-        push(planLines, bits.join(' '), 220);
+        const line = bits.join(' ');
+        // A marketing page can embed a live demo storefront: those "Add to Cart"
+        // product cards (a furniture grid on the Nazmart page) are not licence
+        // tiers. Classify now, decide after every card is seen.
+        if (PLAN_SIGNAL.test(`${label} ${line} ${ctaLabel} ${cardText}`)) push(planLines, line, 220);
+        else push(otherCards, line, 220);
       });
+
+    // Prefer licence/plan-shaped cards. Demo grids are only used when the page
+    // shows nothing plan-shaped at all (a plain "Starter/Pro" pricing table).
+    if (!planLines.length) {
+      for (const l of otherCards) push(planLines, l, 220);
+    }
 
     // Once structured cards are found, the looser passes below only add short
     // supporting lines — long hero paragraphs that merely mention a price are
@@ -511,18 +619,5 @@ export class LivechatPricingService {
       parts.push(`Plans / pricing:\n${planLines.slice(0, 6).map((l) => `- ${l}`).join('\n')}`);
     }
     return parts.join('\n\n').slice(0, MAX_PROMPT_CHARS);
-  }
-
-  /**
-   * Uncached extraction for the legacy path (visitor's current page when the
-   * site has no configured pricing URL). Returns null on any failure.
-   */
-  async fetchPagePricing(url: string): Promise<string | null> {
-    try {
-      const html = await this.fetchHtml(url, 5_000);
-      return this.extractPricingFacts(html, url)?.slice(0, MAX_PROMPT_CHARS) ?? null;
-    } catch {
-      return null;
-    }
   }
 }

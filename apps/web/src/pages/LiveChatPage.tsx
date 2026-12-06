@@ -679,7 +679,7 @@ function SitePricingRow({ site, token }: { site: Site; token: string }) {
   if (!site.pricingUrl) {
     return (
       <div className="text-xs text-muted-foreground border-t border-border/50 pt-2">
-        No pricing page configured — pricing answers come from the knowledge base.
+        No pricing page configured — pricing is read from each visitor's product page and the knowledge base.
       </div>
     );
   }
@@ -1100,7 +1100,7 @@ function SiteFormModal({ site, onClose, onSave, error }: { site: Partial<Site>; 
             </Field>
             <Field
               label="Pricing / offers page URLs"
-              hint="Fetched and cached for 48h. Comma-separated, up to 3 pages (e.g. pricing + current offers). The AI treats these as the authoritative source for plans, prices and promotions. Leave blank to use the knowledge base."
+              hint="Fetched and cached for 48h. Comma-separated, up to 3 pages (e.g. pricing + current offers). The AI treats these as the authoritative source for plans, prices and promotions. The visitor's current product page is also read automatically (cached per URL) and wins on that product; leave this blank when every product has its own pricing page."
             >
               <Input
                 value={draft.pricingUrl ?? ''}
