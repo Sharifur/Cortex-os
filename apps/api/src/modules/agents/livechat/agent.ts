@@ -46,6 +46,15 @@ const APOLOGY_REPLY = 'I ran into an issue processing that — please try asking
 const DEFAULT_AFTER_HOURS_NOTICE = "Heads up — it's outside our business hours right now, so a human reply may take a little longer. I can still help in the meantime!";
 
 /**
+ * How much of the visitor's message the model ever sees. This used to be 800
+ * characters, which silently cut real enquiries in half: a visitor pasting 25
+ * numbered questions had everything past the first ~3 dropped before the model
+ * ran, and the reply dutifully covered exactly those. Whole messages are the
+ * unit of meaning here, so the budget is generous and any truncation is logged.
+ */
+const MAX_VISITOR_CHARS = 6000;
+
+/**
  * Customisation / custom-development asks are a human handoff: the team scopes
  * and quotes them on WhatsApp. The number is operator-configurable in
  * Settings → General (`livechat_custom_work_whatsapp`); this constant is both
@@ -135,6 +144,86 @@ function isWithinBusinessHours(cfg: BusinessHoursConfig, local: { day: number; m
 /** Trailing "?" is the only reliable signal. Regex phrases are too common in closing statements. */
 function looksLikeQuestion(text: string): boolean {
   return text.trim().endsWith('?');
+}
+
+/**
+ * A visitor who sends one message with a dozen numbered questions expects a
+ * dozen answers. Three limits used to make that impossible: the default prompt
+ * caps replies at "2-4 sentences", retrieval runs ONE embedding for the whole
+ * message (so only the best-ranked topic is covered), and the output budget is
+ * sized for a one-line answer. `detectMessageParts` finds the individual
+ * questions so retrieval can run per topic and the prompt can demand an answer
+ * for every one of them.
+ */
+const PART_MARKER = /^\s*(?:\d{1,2}\s*[.)]|[-*•]|q(?:uestion)?\s*\d{1,2}\s*[:.)-])\s+/i;
+/** Retrieval fan-out cap — every part costs one embedding round-trip. */
+const MAX_PART_QUERIES = 10;
+/** How many questions the reply is asked to answer point by point. */
+const MAX_REPLY_PARTS = 30;
+
+function detectMessageParts(text: string): { parts: string[]; isMultiPart: boolean } {
+  const normalized = (text ?? '').replace(/\r\n?/g, '\n');
+  // Short messages can't carry several independent questions.
+  if (normalized.trim().length < 60) return { parts: [], isMultiPart: false };
+
+  const chunks: string[] = [];
+  let current: string[] = [];
+  const flush = () => {
+    const joined = current.join(' ').trim();
+    if (joined) chunks.push(joined);
+    current = [];
+  };
+  for (const line of normalized.split('\n')) {
+    if (PART_MARKER.test(line)) {
+      flush();
+      current.push(line.replace(PART_MARKER, '').trim());
+    } else if (line.trim()) {
+      current.push(line.trim());
+    }
+  }
+  flush();
+
+  // Numbered/bulleted list: keep only the entries that actually ask something, so
+  // section headings ("1. Payment Gateways") don't become answer targets. Two
+  // long numbered questions also qualify — each one deserves its own paragraph,
+  // which a 320-token one-paragraph reply can't give.
+  const numberedQuestions = chunks.filter((c) => c.includes('?') && c.length >= 15);
+  if (numberedQuestions.length >= 3 || (numberedQuestions.length === 2 && normalized.length >= 400)) {
+    return { parts: numberedQuestions.slice(0, MAX_REPLY_PARTS), isMultiPart: true };
+  }
+
+  // Unnumbered burst: "can we add gateways? does it do ssl? what about shipping?"
+  if ((normalized.match(/\?/g) ?? []).length >= 3) {
+    const sentences = normalized
+      .split(/(?<=\?)\s+|\n+/)
+      .map((s) => s.trim())
+      .filter((s) => s.includes('?') && s.length >= 15);
+    if (sentences.length >= 3) return { parts: sentences.slice(0, MAX_REPLY_PARTS), isMultiPart: true };
+  }
+
+  return { parts: [], isMultiPart: false };
+}
+
+/**
+ * Drop the sentences that fail `isBad` while keeping the reply's line structure.
+ * Point-by-point answers must survive a cleanup pass with their line breaks
+ * intact — collapsing everything onto one line turns a 25-point answer into a
+ * wall of text.
+ */
+function filterSentences(reply: string, isBad: (sentence: string) => boolean): { text: string; dropped: number } {
+  let dropped = 0;
+  const lines = reply.split('\n').map((line) => {
+    const kept = line
+      .split(/(?<=[.!?])\s+/)
+      .filter(Boolean)
+      .filter((sentence) => {
+        if (!isBad(sentence)) return true;
+        dropped++;
+        return false;
+      });
+    return kept.join(' ');
+  });
+  return { text: lines.join('\n').trim(), dropped };
 }
 
 /**
@@ -439,7 +528,11 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     const config = await this.getConfig();
     const site = await this.livechat.getSiteById(session.siteId).catch(() => null);
 
-    const { detected: injectionDetected } = stripInjectionAttempts(input.visitorMessage.slice(0, 800));
+    const rawVisitorMessage = input.visitorMessage.slice(0, MAX_VISITOR_CHARS);
+    if (input.visitorMessage.length > MAX_VISITOR_CHARS) {
+      this.logger.warn(`session ${input.sessionId}: visitor message truncated ${input.visitorMessage.length}→${MAX_VISITOR_CHARS} chars`);
+    }
+    const { detected: injectionDetected } = stripInjectionAttempts(rawVisitorMessage);
     if (injectionDetected) {
       // Refuse and stay with the bot. Running the model on a jailbreak attempt
       // wastes tokens and used to escalate the session to a human.
@@ -459,7 +552,8 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       void finalizeRun(r);
       return r;
     }
-    const safeVisitorMessage = redactPii(input.visitorMessage.slice(0, 800));
+    const safeVisitorMessage = redactPii(rawVisitorMessage);
+    const { parts: questionParts, isMultiPart } = detectMessageParts(safeVisitorMessage);
 
     if (site) {
       const limits = await this.livechat.getLimits();
@@ -527,7 +621,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `${priorContext} ${safeVisitorMessage}`.trim().slice(0, 600)
       : safeVisitorMessage;
 
-    const [alwaysOn, samples, blocklist, rejections, references, recentMessages, recentPageviews, visitor, intentResult, customWorkWhatsappRaw] = await Promise.all([
+    const [alwaysOn, samples, blocklist, rejections, baseReferences, partReferences, recentMessages, recentPageviews, visitor, intentResult, customWorkWhatsappRaw] = await Promise.all([
       this.kb.getAlwaysOnContext(this.key, siteKey),
       this.kb.getWritingSamples(this.key, siteKey),
       this.kb.getBlocklistRules(this.key, siteKey),
@@ -536,12 +630,42 @@ export class LivechatAgent implements IAgent, OnModuleInit {
         this.logger.warn(`KB search failed: ${e.message}`);
         return [];
       }),
+      // A multi-question message spans topics that one blended embedding can't
+      // cover, so each sub-question gets its own small search. When there are
+      // more questions than we can afford to search, sample evenly across the
+      // message so the last sections get covered too — searching only the first
+      // few is what made the model answer Q1-Q3 and drop the rest.
+      isMultiPart
+        ? Promise.all(
+            (questionParts.length <= MAX_PART_QUERIES
+              ? questionParts
+              : Array.from({ length: MAX_PART_QUERIES }, (_, i) => questionParts[Math.floor((i * questionParts.length) / MAX_PART_QUERIES)])
+            ).map((part) =>
+              this.kb.searchEntries(part.slice(0, 300), this.key, 3, siteKey).catch(() => [] as KnowledgeEntry[]),
+            ),
+          ).then((groups) => groups.flat())
+        : Promise.resolve([] as KnowledgeEntry[]),
       Promise.resolve(recentMessagesForIntent),
       this.livechat.getRecentPageviews(session.visitorPk, 5),
       this.livechat.getVisitor(session.visitorPk),
       this.intent.classify(safeVisitorMessage, intentThread).catch(() => ({ intent: 'new_question' as VisitorIntent, sentiment: 0 })),
       this.settings.getDecrypted('livechat_custom_work_whatsapp').catch(() => null),
     ]);
+
+    // Merge the per-question hits into the reference pool (de-duped, main-query
+    // hits first) so a point-by-point answer has material for every section.
+    let references = baseReferences;
+    if (isMultiPart && partReferences.length) {
+      const seen = new Set(baseReferences.map((r) => r.id));
+      const merged = [...baseReferences];
+      for (const ref of partReferences) {
+        if (seen.has(ref.id)) continue;
+        seen.add(ref.id);
+        merged.push(ref);
+      }
+      this.logger.log(`session ${input.sessionId}: ${questionParts.length} questions detected — references ${baseReferences.length}→${merged.length}`);
+      references = merged;
+    }
 
     // Customisation handoff target (Settings → General). A blank value falls
     // back to the built-in default so the agent never loses the contact path.
@@ -713,6 +837,9 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       negativeSamples: samples.filter((s) => s.polarity === 'negative'),
       rejections,
       threadHistory,
+      // A message with several questions needs material for each of them, so the
+      // 8-reference default is too tight to answer point by point.
+      referenceLimit: isMultiPart ? 18 : undefined,
     });
 
     const pageCtx = (session.pageContext ?? {}) as {
@@ -746,7 +873,9 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       `- Speak in the first person plural ("we", "our team", "our product"). Never refer to the company in the third person.`,
       `- Never say "let me know if I can help you", "I'm here to assist", "feel free to ask" — those are chatbot tells.`,
       `- Lead with the answer. No "Great question" or "Thanks for reaching out". No greetings, no signatures.`,
-      `- 2-4 sentences max. Direct, useful, then optionally one short forward-moving question.`,
+      `- ${isMultiPart
+        ? `The visitor asked ${questionParts.length} separate questions in one message. Answer every one of them as its own numbered point (2-4 sentences per point) — never a single short paragraph that covers only the first.`
+        : '2-4 sentences max. Direct, useful, then optionally one short forward-moving question.'}`,
       `- Plain text only. Do not use markdown bold/italic/headings — write the actual words instead of wrapping them in **asterisks**.`,
       `- When the visitor's current page is relevant (pricing, docs, a specific feature), reference it naturally.`,
       `- Reply in the same language the visitor is writing in. Do not switch languages mid-conversation.`,
@@ -827,7 +956,14 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `\n\n## Customisation Handoff (this turn)\nThe visitor raised customisation / custom development. Your reply must include our WhatsApp contact: ${customWorkContact}. Ask them to send the details there. In one sentence you may say what our customisation service covers; do not scope the work, quote a price, promise a timeline, or gather requirements here.\n`
       : '';
 
-    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + kbBlock + visitorBlock + intentBlock;
+    // Multi-question answer structure. Injected after the KB block (and after
+    // any operator prompt template) because the default "2-4 sentences" rule and
+    // the KB block's own brevity footer would otherwise win the tie.
+    const multiPartBlock = isMultiPart
+      ? `\n\n## Multi-Part Question (this turn)\nThe visitor sent ${questionParts.length} separate questions in one message. Answer EVERY one of them — silently skipping a question is the failure mode this block exists to prevent.\nTheir questions, in order:\n${questionParts.map((p, i) => `${i + 1}. ${p.length > 220 ? `${p.slice(0, 220)}…` : p}`).join('\n')}\nRules:\n- Reply as numbered points that mirror their numbering, one short paragraph each (2-4 sentences). Put each point on its own line.\n- Answer in their order, and cover every question in their message — including any beyond the list above.\n- For each point say what ships today versus what needs custom development. Never present a roadmap item as available now.\n- If our knowledge is missing a point, say so in that point only ("that one needs custom development / the team can confirm") and continue. Never drop the point, never stop after the first.\n- Where their message groups questions under headings, keep those groupings instead of renumbering from scratch.\n- One short closing line at most. No preamble, no summary of what you just said.\n`
+      : '';
+
+    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
 
     // Per-site LLM override beats the agent-level config.
     const baseLlmOpts = agentLlmOpts(config);
@@ -849,6 +985,10 @@ export class LivechatAgent implements IAgent, OnModuleInit {
         createdAt: new Date().toISOString(),
       });
     }
+    // Multi-question answers need room: ~100 tokens per numbered point plus the
+    // framing. Single-question turns keep the tight 320-token budget that keeps
+    // the chat style short.
+    const maxTokens = isMultiPart ? Math.min(3000, 400 + questionParts.length * 100) : 320;
     let draft: string;
     try {
       const response = await this.llm.streamComplete({
@@ -857,7 +997,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
           { role: 'user', content: safeVisitorMessage },
         ],
         ...llmOpts,
-        maxTokens: 320,
+        maxTokens,
         onToken: ({ delta }) => {
           if (!autoApprove) return; // moderation: don't leak partial drafts
           this.stream.publish(input.sessionId, {
@@ -915,16 +1055,26 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       alwaysOn.filter((e) => ['product', 'service', 'offer', 'fact', 'documentation'].includes(e.entryType)),
       session.currentPageUrl,
       groundingExtras,
+      safeVisitorMessage,
     ).catch(() => ({ grounded: true as const }));
     if (!groundingResult.grounded) {
       // Don't hand the whole conversation to a human just because one draft
-      // contained an unverifiable detail. Replace it with a short honest
-      // deflection (the same fallback the prompt already allows) and record
-      // the gap so the KB can be improved. Escalation stays reserved for
-      // explicit human requests, strong negativity and rate limits.
-      this.logger.warn(`session ${input.sessionId}: grounding check failed — claim: "${groundingResult.claim}" — posting safe deflection`);
+      // contained an unverifiable detail. Record the gap so the KB can be
+      // improved. Escalation stays reserved for explicit human requests, strong
+      // negativity and rate limits.
+      this.logger.warn(`session ${input.sessionId}: grounding check failed — claim: "${groundingResult.claim}"`);
       void this.livechat.saveKbGap({ siteKey: siteKey ?? 'unknown', visitorQuestion: safeVisitorMessage, escalationReason: 'grounding_failed', sessionId: input.sessionId }).catch(() => undefined);
-      draft = `I don't have that detail confirmed in our docs right now — our team can follow up on it if you'd like.`;
+      // A point-by-point answer covering a dozen questions shouldn't be thrown
+      // away because one figure inside one point couldn't be verified — drop the
+      // offending sentences and keep the rest. Short replies (and answers where
+      // most of the text was unverifiable) still get the honest deflection.
+      const pruned = isMultiPart ? this.stripUnverifiedSentences(draft, groundingResult.missing) : '';
+      if (pruned && pruned.length >= draft.length * 0.5) {
+        this.logger.log(`session ${input.sessionId}: pruned ${groundingResult.missing.length} unverified claim(s), kept the rest of the multi-part answer`);
+        draft = pruned;
+      } else {
+        draft = `I don't have that detail confirmed in our docs right now — our team can follow up on it if you'd like.`;
+      }
     }
 
     const disclosureReplacement = this.filterDisclosure(draft, productLabel, safeVisitorMessage);
@@ -1307,23 +1457,13 @@ export class LivechatAgent implements IAgent, OnModuleInit {
    * a spaced "@" is dropped rather than shown to the visitor.
    */
   private stripCorruptedContacts(reply: string): { text: string; dropped: number } {
-    const sentences = reply.split(/(?<=[.!?])\s+/).filter(Boolean);
-    const kept: string[] = [];
-    let dropped = 0;
-    for (const sentence of sentences) {
-      const spacedAt = /\s@\s/.test(sentence);
-      const badEmail = (sentence.match(/\S+@\S+/g) ?? [])
-        // URLs may legitimately carry "@" (e.g. a profile link) — only judge
-        // tokens that look like bare addresses.
-        .filter((token) => !token.includes('/'))
-        .some((token) => !LivechatAgent.WELL_FORMED_EMAIL.test(token.replace(/[.,;:!?)\]]+$/, '')));
-      if (spacedAt || badEmail) {
-        dropped++;
-        continue;
-      }
-      kept.push(sentence);
-    }
-    return { text: kept.join(' ').trim(), dropped };
+    const spacedAt = /\s@\s/;
+    const badEmail = (sentence: string) => (sentence.match(/\S+@\S+/g) ?? [])
+      // URLs may legitimately carry "@" (e.g. a profile link) — only judge
+      // tokens that look like bare addresses.
+      .filter((token) => !token.includes('/'))
+      .some((token) => !LivechatAgent.WELL_FORMED_EMAIL.test(token.replace(/[.,;:!?)\]]+$/, '')));
+    return filterSentences(reply, (sentence) => spacedAt.test(sentence) || badEmail(sentence));
   }
 
   /**
@@ -1343,6 +1483,10 @@ export class LivechatAgent implements IAgent, OnModuleInit {
 
   private async selfCritique(draft: string, visitorMessage: string, voiceProfile?: string, blocklist?: string[]): Promise<string> {
     try {
+      // Budget the rewrite for the draft's own length. A 300-token cap truncated
+      // any long answer, the JSON failed to parse, and the edit was silently
+      // discarded — fine for one-liners, useless for point-by-point replies.
+      const rewriteBudget = Math.max(300, Math.min(2400, Math.ceil(draft.length / 2)));
       const critique = await this.llm.complete({
         messages: [
           {
@@ -1350,13 +1494,14 @@ export class LivechatAgent implements IAgent, OnModuleInit {
             content: `You are a strict editor. Review this draft live chat reply.
 Voice: ${voiceProfile ?? 'direct, friendly, no corporate jargon'}
 Avoid: ${blocklist?.join(', ') || 'none specified'}
+If the draft answers several numbered questions, keep every point — tighten wording only, never merge, shorten or drop a point.
 If the draft is good, return: {"ok":true}
 If not, rewrite and return: {"ok":false,"revised":"improved reply here"}`,
           },
           { role: 'user', content: `Visitor: "${visitorMessage.slice(0, 200)}"\n\nDraft: "${draft}"` },
         ],
         agentKey: this.key,
-        maxTokens: 300,
+        maxTokens: rewriteBudget,
       });
       const result = JSON.parse(critique.content);
       if (!result.ok && typeof result.revised === 'string') return result.revised.trim();
@@ -1372,7 +1517,8 @@ If not, rewrite and return: {"ok":false,"revised":"improved reply here"}`,
     catalog: KnowledgeEntry[],
     currentPageUrl?: string | null,
     extraContext?: string | null,
-  ): Promise<{ grounded: true } | { grounded: false; claim: string }> {
+    visitorMessage?: string | null,
+  ): Promise<{ grounded: true } | { grounded: false; claim: string; missing: string[] }> {
     const allEntries = [...references, ...catalog];
     // If there is no KB text and no live pricing snapshot, skip — the coverage
     // gate already handled the empty case.
@@ -1415,6 +1561,9 @@ If not, rewrite and return: {"ok":false,"revised":"improved reply here"}`,
     const kbText = canonicalPrice([
       ...allEntries.map((e) => `${e.title} ${e.content} ${e.sourceUrl ?? ''}`),
       extraContext ?? '',
+      // Restating the visitor's own numbers ("could we charge a flat $0.05 per
+      // order?") is not a hallucination, so their message counts as a source.
+      visitorMessage ?? '',
     ].join(' '));
 
     // Boundary-aware match: "$5" must not be satisfied by "$5.54", and "10"
@@ -1446,7 +1595,18 @@ If not, rewrite and return: {"ok":false,"revised":"improved reply here"}`,
 
     const missing = [...tokens].filter((t) => !isOwnSiteUrl(t) && !present(t));
     if (!missing.length) return { grounded: true };
-    return { grounded: false, claim: missing[0].slice(0, 60) };
+    return { grounded: false, claim: missing[0].slice(0, 60), missing };
+  }
+
+  /**
+   * Remove only the sentences that carry an unverifiable figure. Used for long
+   * point-by-point answers, where replacing the whole reply because one number
+   * is missing would throw away eleven correct answers.
+   */
+  private stripUnverifiedSentences(reply: string, claims: string[]): string {
+    if (!claims.length) return reply;
+    const flat = (t: string) => t.toLowerCase().replace(/,(?=\d)/g, '');
+    return filterSentences(reply, (sentence) => claims.some((c) => flat(sentence).includes(c))).text;
   }
 
   /**

@@ -21,6 +21,11 @@ export interface KbPromptBlockParams {
   negativeSamples: WritingSample[];
   rejections: string[];
   threadHistory?: { role: 'customer' | 'agent'; text: string }[];
+  /**
+   * How many retrieved references to render (default 8). Multi-question visitor
+   * messages need a higher ceiling — each question was retrieved separately.
+   */
+  referenceLimit?: number;
 }
 
 @Injectable()
@@ -605,7 +610,7 @@ export class KnowledgeBaseService {
   // ─── KB prompt block builder ───────────────────────────────────────────────
 
   buildKbPromptBlock(params: KbPromptBlockParams): string {
-    const { voiceProfile, facts, catalog, documentation, references, positiveSamples, negativeSamples, rejections, threadHistory } = params;
+    const { voiceProfile, facts, catalog, documentation, references, positiveSamples, negativeSamples, rejections, threadHistory, referenceLimit } = params;
     const parts: string[] = [];
     const catalogIds = new Set((catalog ?? []).map((e) => e.id));
     const dedupedReferences = references.filter((r) => !catalogIds.has(r.id));
@@ -652,7 +657,7 @@ export class KnowledgeBaseService {
     }
 
     if (dedupedReferences.length) {
-      const refText = dedupedReferences.slice(0, 8)
+      const refText = dedupedReferences.slice(0, Math.max(8, referenceLimit ?? 8))
         .map(r => `### ${r.title}\n${trunc(r.content, 800)}`)
         .join('\n\n');
       parts.push(`\n\n## Relevant Knowledge\n${refText}`);

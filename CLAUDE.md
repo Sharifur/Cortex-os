@@ -161,3 +161,25 @@
 
 
 
+
+## Sprint 8 — Long multi-question answers
+**Status:** COMPLETE
+**Started:** 2026-12-10
+**Closed:** 2026-12-10
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-017 | Answer every question in a multi-part visitor message | DONE | HIGH | ~40k | A Nazmart visitor pasted 25 numbered questions across 9 sections; the bot answered Q1-Q3 in three sentences and ignored the rest. Root cause was three stacked limits: (1) the visitor message was truncated to 800 chars before the model ran, so questions 5-25 never entered the prompt; (2) `maxTokens: 320` plus the blanket "2-4 sentences max" rule and the KB block's "be concise" footer capped the reply; (3) retrieval used one blended embedding for the whole message and rendered only 8 references, so only the top-ranked section could be answered. Fix: `MAX_VISITOR_CHARS = 6000` (with truncation logged, injection/PII now scanned on the full text); `detectMessageParts()` splits numbered/bulleted or `?`-dense messages into questions; each question gets its own 3-hit KB search (fan-out 10, sampled evenly across the message), merged de-duped into the reference pool rendered at `referenceLimit: 18`; multi-part turns get a `## Multi-Part Question` block (numbered point per question, shipped-vs-custom, no dropped points) and a `400 + parts×100` token budget (cap 3000). Supporting: `selfCritique` budgets its rewrite from draft length and must keep every point; `groundingCheck` treats the visitor's own message as a source and returns the missing claims so long answers are pruned per sentence instead of replaced wholesale; shared `filterSentences` keeps line breaks intact through cleanup passes. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~40k total
+
+### Notes
+- Message budget / detection: `apps/api/src/modules/agents/livechat/agent.ts` (`MAX_VISITOR_CHARS`, `detectMessageParts`, `PART_MARKER`, `MAX_PART_QUERIES`, `MAX_REPLY_PARTS`).
+- Prompt + budget: same file (`multiPartBlock`, conditional brevity rule, `maxTokens`, `referenceLimit`).
+- Retrieval: same file (per-question `searchEntries` inside the main `Promise.all`, merged de-duped); `knowledge-base.service.ts` (`buildKbPromptBlock` `referenceLimit`).
+- Grounding/cleanup: same file (`groundingCheck` visitor-source + `missing[]`, `stripUnverifiedSentences`, `filterSentences`).
+- KB audit (CX-017): the facts needed for that reply live in `docs.xgenious.com` — 145 Nazmart URLs incl. `fraud-prevention/*` (Uqudo, MaxMind, SEON, IpQualityScore), `courier-integration/*` (Aramex, iMile, DHL, FedEx, UPS), `kyc-verification/*` (Sumsub, Jumio, Trulioo), `custom-domain/*`, `wildcard-subdomain-ssl-certificate/*`, `how-to-use-redis-cache/*`, `plugin-developer-guide/payment-gateway/*`. The marketing product page only says "19+ payment gateways" and names no provider; it cannot answer those questions. Two KB defects to correct by hand: the bundle entry claims the $99 bundle is "core + SMS gateway, other plugins separate" (the bundle page says all plugins included), and there is no commission/`CommissionManage` or `SocialInbox` documentation anywhere public. A full sitemap import would pull 757 URLs across 28 sibling products, so scope the import to the Nazmart paths.
