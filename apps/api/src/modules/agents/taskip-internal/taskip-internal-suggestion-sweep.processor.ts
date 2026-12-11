@@ -1,4 +1,5 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { guardWorker } from '../../../common/queue/worker-guard';
 import { Logger, OnModuleInit } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
 import { TaskipInternalSuggestionSweepService } from './taskip-internal-suggestion-sweep.service';
@@ -28,6 +29,7 @@ export class TaskipInternalSuggestionSweepProcessor extends WorkerHost implement
   }
 
   startWorker(): void {
+    guardWorker(this.worker, this.logger);
     this.worker.run().catch((err) => this.logger.error('Suggestion sweep worker crashed', err));
   }
 

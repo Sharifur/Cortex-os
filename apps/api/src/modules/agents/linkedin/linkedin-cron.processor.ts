@@ -1,4 +1,5 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { guardWorker } from '../../../common/queue/worker-guard';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { AgentRuntimeService } from '../runtime/agent-runtime.service';
@@ -13,6 +14,7 @@ export class LinkedInCronProcessor extends WorkerHost {
   private readonly logger = new Logger(LinkedInCronProcessor.name);
 
   startWorker(): void {
+    guardWorker(this.worker, this.logger);
     this.worker.run().catch((err) => this.logger.error('Worker crashed', err));
   }
 
