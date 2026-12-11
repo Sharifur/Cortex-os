@@ -1,4 +1,5 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { guardWorker } from '../../../../common/queue/worker-guard';
 import { Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Job } from 'bullmq';
@@ -16,6 +17,7 @@ export class AgentExecuteProcessor extends WorkerHost {
   private readonly logger = new Logger(AgentExecuteProcessor.name);
 
   startWorker(): void {
+    guardWorker(this.worker, this.logger);
     this.worker.run().catch((err) => this.logger.error('Worker crashed', err));
   }
 

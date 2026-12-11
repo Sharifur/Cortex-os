@@ -1,4 +1,5 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { guardWorker } from '../../../common/queue/worker-guard';
 import { Logger, OnModuleInit } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
 import { TaskipInternalEmailService } from './taskip-internal-email.service';
@@ -28,6 +29,7 @@ export class TaskipInternalEmailSweepProcessor extends WorkerHost implements OnM
   }
 
   startWorker(): void {
+    guardWorker(this.worker, this.logger);
     this.worker.run().catch((err) => this.logger.error('Email sweep worker crashed', err));
   }
 

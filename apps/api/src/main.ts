@@ -32,6 +32,34 @@ function assertJwtSecret(): void {
   }
 }
 
+/**
+ * Last-resort safety net. A queue connection error or an EventEmitter 'error'
+ * from a library used to terminate the API outright — a Redis MISCONF while the
+ * VPS disk was full took the entire site down (503) even though only background
+ * sweeps were affected. Log and keep serving HTTP; exit only when they arrive in
+ * a burst, so the orchestrator can restart a genuinely broken container instead
+ * of us pretending to be healthy.
+ */
+let crashCount = 0;
+let crashWindowAt = Date.now();
+function noteCrash(kind: string, err: unknown): void {
+  const now = Date.now();
+  if (now - crashWindowAt > 60_000) {
+    crashCount = 0;
+    crashWindowAt = now;
+  }
+  crashCount += 1;
+  // eslint-disable-next-line no-console
+  console.error(`[process] ${kind} ${crashCount}/100 in window:`, err);
+  if (crashCount >= 100) {
+    // eslint-disable-next-line no-console
+    console.error('[process] too many fatal errors in a row — exiting so the container restarts');
+    process.exit(1);
+  }
+}
+process.on('unhandledRejection', (reason) => noteCrash('unhandled rejection', reason));
+process.on('uncaughtException', (err) => noteCrash('uncaught exception', err));
+
 async function bootstrap() {
   assertJwtSecret();
 

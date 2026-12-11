@@ -225,3 +225,25 @@
 - Resolution + normalisation: `apps/api/src/modules/agents/livechat/agent.ts` (`customWorkWhatsapp` block, `normalizeWhatsAppNumber`, `whatsAppLink`).
 - Field plumbing: `livechat/schema.ts`, `livechat.service.ts` (row type, create/update DTOs, insert, update set, `toSiteRow`), `LiveChatPage.tsx` (site form).
 - Settings description now documents the per-site override: `settings.definitions.ts`.
+
+## Sprint 11 — Worker resilience
+**Status:** COMPLETE
+**Started:** 2026-12-11
+**Closed:** 2026-12-11
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|--------|----------|-------------|
+| CX-020 | Queue errors must not terminate the API | DONE | HIGH | ~20k | cortex.xgenious.com returned 503 for hours. Root cause was infra: the VPS disk hit 100%, Redis refused RDB snapshots (`MISCONF … stop-writes-on-bgsave-error`), BullMQ raised `error` on its blocking connection with no listener, Node killed the process (exit=1, not OOM), the container went unhealthy and Caddy reported "no available server". The chat code was innocent — the running image was the previous commit, the queued 4960078 deploy never built (buildkit still going 2h later with zero bytes free). Fix: `guardWorker()` in `common/queue/worker-guard.ts` attaches `error` listeners to all ten workers and their blocking ioredis client; `main.ts` logs `unhandledRejection`/`uncaughtException` and only exits on a 100-in-60s burst. Ops: freed 4.7 GB build cache + 700 MB journals + 4.9 GB unused images → 22 GB free (was 0). |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~20k total
+
+### Notes
+- Guard: `apps/api/src/common/queue/worker-guard.ts`; called at the top of `startWorker()` in all ten processors (agents runtime, tasks, taskip-internal, linkedin, design-studio).
+- Process handlers: `apps/api/src/main.ts` (`noteCrash`, thresholds).
+- Diagnosed live over SSH: `docker inspect` showed `exited exit=1 oom=false`; logs showed the Redis MISCONF ReplyErrors from `bzpopmin` on `bull:agent-followup`, `correction-analysis`, `approval-sweep`, `task-sweep`.
+- Migrations DO run on boot (`runMigrations()` behind `RUN_MIGRATIONS_ON_BOOT`), so migration 0099 applies on the next redeploy.
+- Follow-ups: rotate the root password shared during the incident and switch to key-only SSH; the disk (72 GB, 70% used) will need pruning or resizing again — old images are the main grower.

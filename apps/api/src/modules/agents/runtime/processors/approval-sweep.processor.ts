@@ -1,4 +1,5 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { guardWorker } from '../../../../common/queue/worker-guard';
 import { Logger, Optional } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { ApprovalService } from '../approval.service';
@@ -14,6 +15,7 @@ export class ApprovalSweepProcessor extends WorkerHost {
   private lastRetentionPruneMs = 0;
 
   startWorker(): void {
+    guardWorker(this.worker, this.logger);
     this.worker.run().catch((err) => this.logger.error('Worker crashed', err));
   }
 
