@@ -21,6 +21,11 @@ export interface KbPromptBlockParams {
   negativeSamples: WritingSample[];
   rejections: string[];
   threadHistory?: { role: 'customer' | 'agent'; text: string }[];
+  /**
+   * How many retrieved references to render (default 8). Multi-question visitor
+   * messages need a higher ceiling — each question was retrieved separately.
+   */
+  referenceLimit?: number;
 }
 
 @Injectable()
@@ -605,7 +610,7 @@ export class KnowledgeBaseService {
   // ─── KB prompt block builder ───────────────────────────────────────────────
 
   buildKbPromptBlock(params: KbPromptBlockParams): string {
-    const { voiceProfile, facts, catalog, documentation, references, positiveSamples, negativeSamples, rejections, threadHistory } = params;
+    const { voiceProfile, facts, catalog, documentation, references, positiveSamples, negativeSamples, rejections, threadHistory, referenceLimit } = params;
     const parts: string[] = [];
     const catalogIds = new Set((catalog ?? []).map((e) => e.id));
     const dedupedReferences = references.filter((r) => !catalogIds.has(r.id));
@@ -615,10 +620,12 @@ export class KnowledgeBaseService {
     }
 
     if (facts.length) {
+      // The operator wrote these expecting the agent to use them; a hard 800-char
+      // cut silently dropped whichever facts sorted last.
       const factText = facts
-        .map(f => `- **${f.title}**: ${trunc(f.content, 200)}`)
+        .map(f => `- **${f.title}**: ${trunc(f.content, 300)}`)
         .join('\n')
-        .slice(0, 800);
+        .slice(0, 1200);
       parts.push(`\n\n## Key Facts (always apply)\n${factText}`);
     }
 
@@ -629,15 +636,19 @@ export class KnowledgeBaseService {
           grouped[e.entryType].push(e);
         }
       }
+      // 500 chars cut most product entries mid-feature-list, so "does it support
+      // Arabic / RTL / X" answers that live below the fold never reached the
+      // model. Catalogue entries are few (and product-locked to one on a deep
+      // page), so the budget can be generous.
       const sections: string[] = [];
       if (grouped.product.length) {
-        sections.push(`### Products\n${grouped.product.map(p => `- **${p.title}**: ${trunc(p.content, 500)}`).join('\n')}`);
+        sections.push(`### Products\n${grouped.product.map(p => `- **${p.title}**: ${trunc(p.content, 900)}`).join('\n')}`);
       }
       if (grouped.service.length) {
-        sections.push(`### Services\n${grouped.service.map(s => `- **${s.title}**: ${trunc(s.content, 500)}`).join('\n')}`);
+        sections.push(`### Services\n${grouped.service.map(s => `- **${s.title}**: ${trunc(s.content, 900)}`).join('\n')}`);
       }
       if (grouped.offer.length) {
-        sections.push(`### Active Offers\n${grouped.offer.map(o => `- **${o.title}**: ${trunc(o.content, 500)}`).join('\n')}`);
+        sections.push(`### Active Offers\n${grouped.offer.map(o => `- **${o.title}**: ${trunc(o.content, 900)}`).join('\n')}`);
       }
       if (sections.length) {
         parts.push(`\n\n## What You Can Pitch\n${sections.join('\n\n')}\nMention these only when the visitor's question is relevant — never force a pitch.`);
@@ -652,7 +663,7 @@ export class KnowledgeBaseService {
     }
 
     if (dedupedReferences.length) {
-      const refText = dedupedReferences.slice(0, 8)
+      const refText = dedupedReferences.slice(0, Math.max(8, referenceLimit ?? 8))
         .map(r => `### ${r.title}\n${trunc(r.content, 800)}`)
         .join('\n\n');
       parts.push(`\n\n## Relevant Knowledge\n${refText}`);
