@@ -183,3 +183,24 @@
 - Retrieval: same file (per-question `searchEntries` inside the main `Promise.all`, merged de-duped); `knowledge-base.service.ts` (`buildKbPromptBlock` `referenceLimit`).
 - Grounding/cleanup: same file (`groundingCheck` visitor-source + `missing[]`, `stripUnverifiedSentences`, `filterSentences`).
 - KB audit (CX-017): the facts needed for that reply live in `docs.xgenious.com` — 145 Nazmart URLs incl. `fraud-prevention/*` (Uqudo, MaxMind, SEON, IpQualityScore), `courier-integration/*` (Aramex, iMile, DHL, FedEx, UPS), `kyc-verification/*` (Sumsub, Jumio, Trulioo), `custom-domain/*`, `wildcard-subdomain-ssl-certificate/*`, `how-to-use-redis-cache/*`, `plugin-developer-guide/payment-gateway/*`. The marketing product page only says "19+ payment gateways" and names no provider; it cannot answer those questions. Two KB defects to correct by hand: the bundle entry claims the $99 bundle is "core + SMS gateway, other plugins separate" (the bundle page says all plugins included), and there is no commission/`CommissionManage` or `SocialInbox` documentation anywhere public. A full sitemap import would pull 757 URLs across 28 sibling products, so scope the import to the Nazmart paths.
+
+## Sprint 9 — Pre-sales dead ends
+**Status:** COMPLETE
+**Started:** 2026-12-11
+**Closed:** 2026-12-11
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-018 | Stop asking visitors for a purchase code | DONE | HIGH | ~20k | A pre-sales visitor asked whether Arabic is supported and the reply ended with "open a ticket at xgenious.com/login with your purchase code". Traced to the imported `common-documentation/how-to-open-support-ticket` docs page ("have your purchase code ready … xgenious.com/login"), i.e. a post-purchase support procedure retrieved for a pre-sales question — not a prompt rule, the livechat prompt never mentioned codes. Fix: a scope rule forbidding purchase code / licence key / order number / invoice requests with the sales path offered instead, plus `stripPurchaseCodeRequests()` as a deterministic backstop on the final draft (exempts denials and product instructions that name a code next to a UI location, and cleans up a numbered marker left behind when a point is dropped). Also raised KB prompt budgets this sprint: catalogue entries 500→900 chars, key facts 200→300 each and 800→1200 total (the join-then-slice cut whole facts that sorted last). |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~20k total
+
+### Notes
+- Prompt rule: `apps/api/src/modules/agents/livechat/agent.ts` (`defaultSystem`, scope rules — "Never ask the visitor for a purchase code…").
+- Backstop: same file (`stripPurchaseCodeRequests`, wired next to `stripCorruptedContacts`).
+- Budgets: `apps/api/src/modules/knowledge-base/knowledge-base.service.ts` (`buildKbPromptBlock` — catalogue 900, facts 300/1200).
+- Content follow-up: exclude `common-documentation/support-ticket` and `how-to-open-support-ticket` from the visitor-facing KB; the support portal is for existing customers, not pre-sales questions.
