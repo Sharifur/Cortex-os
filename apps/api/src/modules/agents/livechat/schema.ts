@@ -28,6 +28,7 @@ export const livechatSites = pgTable(
     transcriptFrom: text('transcript_from'),
     humanAlertEmail: text('human_alert_email'),
     topicHandlingRules: text('topic_handling_rules'),
+    customWorkWhatsapp: text('custom_work_whatsapp'),
     requireEmail: boolean('require_email').notNull().default(false),
     widgetCacheBust: text('widget_cache_bust'),
     createdAt: timestamp('created_at').notNull().defaultNow(),

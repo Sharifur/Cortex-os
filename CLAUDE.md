@@ -204,3 +204,24 @@
 - Backstop: same file (`stripPurchaseCodeRequests`, wired next to `stripCorruptedContacts`).
 - Budgets: `apps/api/src/modules/knowledge-base/knowledge-base.service.ts` (`buildKbPromptBlock` — catalogue 900, facts 300/1200).
 - Content follow-up: exclude `common-documentation/support-ticket` and `how-to-open-support-ticket` from the visitor-facing KB; the support portal is for existing customers, not pre-sales questions.
+
+## Sprint 10 — Per-site WhatsApp handoff
+**Status:** COMPLETE
+**Started:** 2026-12-11
+**Closed:** 2026-12-11
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-019 | Customisation WhatsApp number per site | DONE | HIGH | ~20k | A taskip.net visitor asked about the white-label add-on and the bot handed over xgenious.com's number (+8801811666560), because the handoff number lived only in the global `livechat_custom_work_whatsapp` setting. Migration `0099` adds `livechat_sites.custom_work_whatsapp`; the agent resolves per-site → global setting → built-in default, and the site form gains a "Customisation WhatsApp number" field. `normalizeWhatsAppNumber()` accepts local formats (`01847111881` → `+8801847111881`) since a wa.me link without a country code opens an empty chat. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~20k total
+
+### Notes
+- Migration: `apps/api/drizzle/0099_livechat_site_custom_whatsapp.sql` (+ `meta/_journal.json` entry, same hand-written pattern as 0092-0098).
+- Resolution + normalisation: `apps/api/src/modules/agents/livechat/agent.ts` (`customWorkWhatsapp` block, `normalizeWhatsAppNumber`, `whatsAppLink`).
+- Field plumbing: `livechat/schema.ts`, `livechat.service.ts` (row type, create/update DTOs, insert, update set, `toSiteRow`), `LiveChatPage.tsx` (site form).
+- Settings description now documents the per-site override: `settings.definitions.ts`.

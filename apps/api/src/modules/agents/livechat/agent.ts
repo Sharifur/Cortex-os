@@ -93,6 +93,20 @@ function whatsAppLink(number: string | null | undefined): string | null {
   return digits.length >= 8 ? `https://wa.me/${digits}` : null;
 }
 
+/**
+ * Normalise to the international form wa.me requires. Operators paste local
+ * numbers ("01847111881"); without a country code the wa.me link opens an empty
+ * chat, so the handoff looks broken. Bangladeshi mobiles — the market we sell
+ * into — are 11 digits starting with 0, so those resolve to +880.
+ */
+function normalizeWhatsAppNumber(raw: string | null | undefined): string {
+  const digits = (raw ?? '').replace(/[^\d]/g, '');
+  if (!digits) return '';
+  const withoutPrefix = digits.replace(/^00/, '');
+  if (/^0\d{10}$/.test(withoutPrefix)) return `+880${withoutPrefix.slice(1)}`;
+  return `+${withoutPrefix}`;
+}
+
 interface BusinessHoursConfig {
   enabled: boolean;
   timezone: string;
@@ -669,7 +683,11 @@ export class LivechatAgent implements IAgent, OnModuleInit {
 
     // Customisation handoff target (Settings → General). A blank value falls
     // back to the built-in default so the agent never loses the contact path.
-    const customWorkWhatsapp = (customWorkWhatsappRaw ?? '').trim() || DEFAULT_CUSTOM_WORK_WHATSAPP;
+    const customWorkWhatsapp = normalizeWhatsAppNumber(
+      // Per-site number wins, then the global setting, then the built-in default.
+      // taskip.net and xgenious.com hand out different numbers.
+      (site?.customWorkWhatsapp ?? '').trim() || (customWorkWhatsappRaw ?? '').trim() || DEFAULT_CUSTOM_WORK_WHATSAPP,
+    );
     const customWorkLink = whatsAppLink(customWorkWhatsapp);
     const customWorkContact = customWorkLink ? `${customWorkWhatsapp} (${customWorkLink})` : customWorkWhatsapp;
     const customWorkDigits = customWorkWhatsapp.replace(/[^\d]/g, '');

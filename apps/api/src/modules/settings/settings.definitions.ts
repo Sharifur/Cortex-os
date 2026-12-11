@@ -398,8 +398,8 @@ export const SETTING_DEFINITIONS: Record<string, SettingDefinition> = {
     defaultValue: '500',
   },
   livechat_custom_work_whatsapp: {
-    label: 'Live Chat — Customisation WhatsApp number',
-    description: 'WhatsApp number the AI hands to visitors who ask about customisation, custom development, modifications or new features. Include the country code (e.g. +8801811666560). A click-to-chat wa.me link is generated automatically.',
+    label: 'Live Chat — Customisation WhatsApp number (default)',
+    description: 'Default WhatsApp number the AI hands to visitors who ask about customisation, custom development, modifications or new features. Include the country code (e.g. +8801811666560). A click-to-chat wa.me link is generated automatically. Each site can override this in Live Chat → Sites → Customisation WhatsApp number — leave the per-site field blank to use this value.',
     isSecret: false,
     group: 'general',
     defaultValue: '+8801811666560',
