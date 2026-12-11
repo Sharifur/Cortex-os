@@ -92,6 +92,7 @@ interface Site {
   transcriptFrom: string | null;
   humanAlertEmail: string | null;
   topicHandlingRules: string | null;
+  customWorkWhatsapp: string | null;
   createdAt: string;
 }
 
@@ -515,6 +516,7 @@ function SitesTab() {
         transcriptFrom: s.transcriptFrom ?? null,
         humanAlertEmail: s.humanAlertEmail ?? null,
         topicHandlingRules: s.topicHandlingRules ?? null,
+        customWorkWhatsapp: s.customWorkWhatsapp ?? null,
       };
       if (s.id) {
         return apiFetch(token, `/agents/livechat/sites/${s.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
@@ -1110,6 +1112,16 @@ function SiteFormModal({ site, onClose, onSave, error }: { site: Partial<Site>; 
             </Field>
             <Field label="Reply tone">
               <Input value={draft.replyTone ?? ''} onChange={(e) => setDraft({ ...draft, replyTone: e.target.value })} placeholder="friendly, concise" />
+            </Field>
+            <Field
+              label="Customisation WhatsApp number"
+              hint="Used when the AI hands a custom-work request to your team. Leave blank to use the global number from Settings → General. Local format works — 01847111881 is converted to +8801847111881 for the wa.me link."
+            >
+              <Input
+                value={draft.customWorkWhatsapp ?? ''}
+                onChange={(e) => setDraft({ ...draft, customWorkWhatsapp: e.target.value })}
+                placeholder="+8801811666560"
+              />
             </Field>
             <Field label="Topic handling instructions" hint="Tell the bot how to handle specific topics: support tickets, pricing questions, custom requests, etc. One instruction per line.">
               <textarea

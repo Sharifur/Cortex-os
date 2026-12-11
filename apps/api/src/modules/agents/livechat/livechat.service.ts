@@ -50,6 +50,7 @@ export interface LivechatSiteRow {
   transcriptFrom: string | null;
   humanAlertEmail: string | null;
   topicHandlingRules: string | null;
+  customWorkWhatsapp: string | null;
   requireEmail: boolean;
   widgetCacheBust: string | null;
   createdAt: Date;
@@ -78,6 +79,7 @@ export interface CreateSiteDto {
   transcriptFrom?: string | null;
   humanAlertEmail?: string | null;
   topicHandlingRules?: string | null;
+  customWorkWhatsapp?: string | null;
   requireEmail?: boolean;
 }
 
@@ -104,6 +106,7 @@ export interface UpdateSiteDto {
   transcriptFrom?: string | null;
   humanAlertEmail?: string | null;
   topicHandlingRules?: string | null;
+  customWorkWhatsapp?: string | null;
   requireEmail?: boolean;
 }
 
@@ -1130,6 +1133,7 @@ export class LivechatService implements OnModuleInit {
         transcriptFrom: dto.transcriptFrom?.trim() || null,
         humanAlertEmail: dto.humanAlertEmail?.trim() || null,
         topicHandlingRules: dto.topicHandlingRules?.trim() || null,
+        customWorkWhatsapp: dto.customWorkWhatsapp?.trim() || null,
         requireEmail: dto.requireEmail ?? false,
       })
       .returning();
@@ -1276,6 +1280,7 @@ export class LivechatService implements OnModuleInit {
     if (dto.transcriptFrom !== undefined) set.transcriptFrom = dto.transcriptFrom?.trim() || null;
     if (dto.humanAlertEmail !== undefined) set.humanAlertEmail = dto.humanAlertEmail?.trim() || null;
     if (dto.topicHandlingRules !== undefined) set.topicHandlingRules = dto.topicHandlingRules?.trim() || null;
+    if (dto.customWorkWhatsapp !== undefined) set.customWorkWhatsapp = dto.customWorkWhatsapp?.trim() || null;
     if (dto.requireEmail !== undefined) set.requireEmail = dto.requireEmail;
 
     if (Object.keys(set).length === 0) return this.toSiteRow(existing);
@@ -1528,6 +1533,7 @@ export class LivechatService implements OnModuleInit {
       transcriptFrom: r.transcriptFrom,
       humanAlertEmail: r.humanAlertEmail ?? null,
       topicHandlingRules: r.topicHandlingRules ?? null,
+      customWorkWhatsapp: r.customWorkWhatsapp ?? null,
       requireEmail: r.requireEmail,
       widgetCacheBust: r.widgetCacheBust ?? null,
       createdAt: r.createdAt,
