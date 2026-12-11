@@ -887,6 +887,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       `- If you don't have enough information to answer an on-topic question, say "I don't have that detail right now — our team will follow up." Do NOT make up or guess facts not present in the Knowledge Base below.`,
       `- If you have partial information about a topic, share what you do know and flag the gap: "I know X, but I'm not sure about Y — our team can confirm."`,
       `- Custom project pricing: never invent a price range or estimate for a custom build. Quote only published starting prices from the Knowledge Base, state that the final quote depends on scope, and point to the sales/contact path (book a call or email).`,
+      `- Never ask the visitor for a purchase code, licence key, order number or invoice. You cannot verify them, and a visitor still evaluating the product has none — asking reads as a dead end and loses the sale. Our setup docs describe the support-portal procedure for existing customers; that is not an answer to a pre-sales question. When something genuinely needs confirming, offer the sales path (a call, the contact form, or WhatsApp) and let the team check records.`,
       `- Customisation handoff (mandatory): when the visitor mentions customisation, customisation options, custom development, modifications, extensions, integrations, rebranding, white-labelling, or adding new features to our product, tell them custom work is arranged with our team on WhatsApp at ${customWorkWhatsapp}${customWorkLink ? ` (${customWorkLink})` : ''} and ask them to send the requirements there. Give that WhatsApp contact inside the reply itself. Never scope the work, quote a price for it, promise a timeline, or say "I'll point you to the right place" / "our team will get back to you" without the WhatsApp contact in the same reply.`,
       // Only a multi-product catalog needs the "which product?" clarification.
       // Single-product sites (the common case) must answer directly instead of
@@ -1091,6 +1092,16 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     if (contactCheck.dropped) {
       this.logger.warn(`session ${input.sessionId}: dropped ${contactCheck.dropped} sentence(s) with mangled contact details`);
       draft = contactCheck.text || FALLBACK_REPLY;
+    }
+
+    // Purchase-code backstop. The prompt forbids asking for one, but our setup
+    // docs describe the support-portal procedure ("have your purchase code ready
+    // … xgenious.com/login"), so a retrieved how-to-open-a-ticket page can still
+    // push the model into demanding a code from a visitor who has not bought yet.
+    const codeCheck = this.stripPurchaseCodeRequests(draft);
+    if (codeCheck.dropped) {
+      this.logger.warn(`session ${input.sessionId}: dropped ${codeCheck.dropped} sentence(s) asking for a purchase code`);
+      draft = codeCheck.text || FALLBACK_REPLY;
     }
 
     if (customWorkRequest && !customWorkAlreadyGiven) {
@@ -1464,6 +1475,34 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       .filter((token) => !token.includes('/'))
       .some((token) => !LivechatAgent.WELL_FORMED_EMAIL.test(token.replace(/[.,;:!?)\]]+$/, '')));
     return filterSentences(reply, (sentence) => spacedAt.test(sentence) || badEmail(sentence));
+  }
+
+  /**
+   * Drop sentences that ask the visitor for a purchase code, licence key, order
+   * number or invoice. The bot cannot verify any of them, and pre-sales visitors
+   * have none — the request only kills the conversation. Grounded in a real
+   * miss: a visitor asked whether Arabic is supported and the reply ended with
+   * "open a ticket at xgenious.com/login with your purchase code", lifted from
+   * our how-to-open-a-support-ticket docs page.
+   */
+  private stripPurchaseCodeRequests(reply: string): { text: string; dropped: number } {
+    const identifies = /(your|the|item)\s+(envato\s+|codecanyon\s+)?(purchase|licen[cs]e)\s+(code|key|number)/i;
+    // Exempt the legitimate cases: a denial ("we don't need your code") and
+    // product instructions that name a code alongside a UI location ("enter your
+    // purchase code under Settings → Licenses"). What's left is a demand for the
+    // visitor's code in this chat, which is never useful — the bot cannot verify
+    // it and a pre-sales visitor has none.
+    const exempt = /\b(no|not|never|don'?t|doesn'?t|won'?t|without|needn'?t|settings?|dashboard|admin|plugin|install\w*|activat\w*|panel|menu)\b/i;
+    const result = filterSentences(reply, (sentence) => identifies.test(sentence) && !exempt.test(sentence));
+    if (!result.dropped) return result;
+    // A dropped point can leave its number behind ("1. …" → "1."); clean that up
+    // so a point-by-point reply doesn't end on a stray marker.
+    const text = result.text
+      .split('\n')
+      .filter((line) => !/^\s*\d{1,2}[.)]\s*$/.test(line))
+      .join('\n')
+      .trim();
+    return { text, dropped: result.dropped };
   }
 
   /**
