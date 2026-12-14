@@ -270,3 +270,25 @@
 - Injectable in `livechat.module.ts`; nothing to configure per site. The homepage is read from `livechat_sites.origin`, so a site whose nav is JS-only (links not in the HTML) gets the honest no-link path rather than a wrong answer.
 - Content follow-up: operators can still add roadmap/changelog facts to the KB if they want the bot to describe what is on them; the link itself is now found automatically.
 
+## Sprint 13 — In-app workspace context
+**Status:** COMPLETE
+**Started:** 2026-12-14
+**Closed:** 2026-12-14
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-022 | Answer signed-in workspace visitors in workspace context | DONE | HIGH | ~25k | A taskip.net visitor inside their workspace (`https://app.taskip.net/aalbio/tasks`, page title "My Tasks - AAL Biosciences Research …") tapped "Pricing" and the bot replied with the pre-sales deflection: "I don't have that detail confirmed in our docs right now — our team can follow up on it if you'd like." The widget also runs inside the product, so a signed-in customer was being treated like a marketing visitor. Fix: `detectAppWorkspace()` recognises `app.<site-domain>/<workspace>/<page>` (same-origin app hosts only; auth/marketing paths such as login/register/pricing/dashboard rejected), pulls the workspace slug from the path and the workspace name from the page title, and injects a `## Workspace Context` block: the visitor is an existing customer, plan/billing questions point to Settings → Billing (current plan, usage, upgrade options), marketing pricing and trial/sign-up CTAs are banned, and no purchase code is requested. Live pricing scraping is skipped for app turns so marketing prices can't leak into a workspace answer. A bare "pricing"/"plans"/"billing"/"upgrade" tap in the app gets a deterministic backstop: the final draft must include the Settings → Billing path and no marketing price or deflection, otherwise it is replaced with the billing guidance. The no-KB-coverage escalation is bypassed for that bare ask so it can still answer. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~25k total
+
+### Notes
+- Detection + prompt/backstop: `apps/api/src/modules/agents/livechat/agent.ts` (`detectAppWorkspace`, `workspaceNameFromTitle`, `appWorkspaceBlock`, `workspaceBillingAsk`).
+- Matching: only `app.<site-host>` (or the site origin itself when it already starts with `app.`); `taskip.net/aalbio/tasks` is not treated as the app.
+- No migration or config. Verified `app.taskip.net/aalbio/tasks` → workspace `aalbio`, name "AAL Biosciences Research", page `tasks`; `app.taskip.net/login` and `taskip.net/aalbio/tasks` → null.
+- Follow-up: if other workspace hosts (custom domains, path-based portals) should count, extend `detectAppWorkspace` or add a per-site app-origin config.
+
+

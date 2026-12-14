@@ -109,6 +109,90 @@ function normalizeWhatsAppNumber(raw: string | null | undefined): string {
 }
 
 /**
+ * A visitor inside the product's own app is an existing customer, not a
+ * pre-sales visitor. taskip.net's widget also runs on app.taskip.net/<workspace>/…,
+ * where "Pricing" means "what is my plan / how do I upgrade" — the marketing
+ * pricing page is the wrong answer, and the pre-sales deflection is worse.
+ */
+interface AppWorkspaceContext {
+  /** First path segment, e.g. "aalbio" in app.taskip.net/aalbio/tasks. */
+  slug: string;
+  /** Workspace name parsed from the page title when the app puts it there. */
+  name: string | null;
+  origin: string;
+  /** Current app section, e.g. "tasks", "invoices", "settings". */
+  page: string | null;
+}
+
+/** Auth/marketing/system paths that are not workspace slugs. */
+const RESERVED_APP_SEGMENTS = new Set([
+  'login', 'signin', 'sign-in', 'register', 'signup', 'sign-up', 'logout', 'signout',
+  'pricing', 'price', 'plans', 'plan', 'billing', 'subscription', 'settings',
+  'dashboard', 'home', 'admin', 'api', 'docs', 'help', 'support', 'onboarding',
+  'invite', 'verify', 'reset', 'forgot-password', 'auth', 'portal', 'app',
+]);
+
+/** Page names that appear in document titles and are not the workspace name. */
+const GENERIC_TITLE_PARTS = /^(?:dashboard|home|my\s+tasks|tasks|projects|clients|companies|invoices|quotations|leads|deals|settings|workspace|overview|calendar|reports|documents|discussions|support|tickets|emails|inbox|forms|pricing|price|plans?|billing|subscription|upgrade|login|sign\s*in|taskip|app)$/i;
+
+function workspaceNameFromTitle(title: string | null | undefined): string | null {
+  if (!title) return null;
+  const parts = title
+    .split(/\s+[|–—]\s+|\s+-\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const candidates = parts.filter(
+    (part) => !GENERIC_TITLE_PARTS.test(part) && !/\btaskip\b/i.test(part) && part.length <= 80,
+  );
+  // Longest non-generic segment is the workspace name: "My Tasks - AAL
+  // Biosciences Research - Taskip" → "AAL Biosciences Research".
+  return candidates.sort((a, b) => b.length - a.length)[0] ?? null;
+}
+
+export function detectAppWorkspace(
+  pageUrl: string | null | undefined,
+  pageTitle: string | null | undefined,
+  siteOrigin?: string | null,
+): AppWorkspaceContext | null {
+  if (!pageUrl) return null;
+  let page: URL;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(page.protocol)) return null;
+
+  const host = page.hostname.toLowerCase();
+  // The app lives on app.<site-domain> (taskip.net → app.taskip.net), or the
+  // site itself is the app origin. Don't treat arbitrary hosts as our app.
+  let matchesAppHost = /^app\./i.test(host);
+  if (siteOrigin) {
+    try {
+      const siteHost = new URL(siteOrigin).hostname.toLowerCase().replace(/^www\./, '');
+      // Only app.<site-domain> (or the site itself when it is already the app
+      // origin). taskip.net/aalbio/tasks is a marketing path, not the app.
+      matchesAppHost = host === `app.${siteHost}` || (siteHost.startsWith('app.') && host === siteHost);
+    } catch {
+      // keep the app.-prefix fallback
+    }
+  }
+  if (!matchesAppHost) return null;
+
+  const segments = page.pathname.split('/').filter(Boolean);
+  const slug = (segments[0] ?? '').toLowerCase();
+  if (!slug || RESERVED_APP_SEGMENTS.has(slug)) return null;
+  if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(slug)) return null;
+
+  return {
+    slug,
+    name: workspaceNameFromTitle(pageTitle),
+    origin: page.origin,
+    page: segments[1] ? segments[1].toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || null : null,
+  };
+}
+
+/**
  * Turns that ask about one of the site's own public pages. These pages are not
  * KB entries — they live in the site navigation — so the bot has to be given
  * the links explicitly and told not to invent their absence.
@@ -622,6 +706,17 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     const safeVisitorMessage = redactPii(rawVisitorMessage);
     const { parts: questionParts, isMultiPart } = detectMessageParts(safeVisitorMessage);
 
+    // Signed-in workspace context. The widget also runs inside the product
+    // (app.taskip.net/<workspace>/…); those visitors are existing customers,
+    // so pricing/billing questions must be answered with their in-app billing
+    // path instead of marketing pricing or "our team can follow up".
+    const appWorkspace = detectAppWorkspace(session.currentPageUrl, session.currentPageTitle, site?.origin);
+    // A bare "Pricing" tap inside the app means "show me my plan", not "quote
+    // the marketing price list". Answerable without KB coverage.
+    const workspaceBillingAsk =
+      !!appWorkspace &&
+      /^\s*(?:pricing|price|plans?|billing|subscription|upgrade|my plan|current plan)\s*[?!.]*\s*$/i.test(safeVisitorMessage);
+
     if (site) {
       const limits = await this.livechat.getLimits();
       const newCount = await this.rateLimit.incrDailyCounter('agent_replies', site.key);
@@ -784,7 +879,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ['product', 'service', 'offer', 'product_qa', 'documentation', 'fact'].includes(e.entryType),
     );
     const isSubstantiveQuestion = !(['greeting', 'thanks', 'leaving', 'affirmation'] as VisitorIntent[]).includes(intentResult.intent);
-    if (!hasAlwaysOnKnowledge && references.length === 0 && !productContext && isSubstantiveQuestion) {
+    if (!hasAlwaysOnKnowledge && references.length === 0 && !productContext && isSubstantiveQuestion && !workspaceBillingAsk) {
       this.logger.log(`session ${input.sessionId}: no KB coverage (intent: ${intentResult.intent}) — escalating`);
       void this.livechat.saveKbGap({ siteKey: siteKey ?? 'unknown', visitorQuestion: safeVisitorMessage, escalationReason: 'no_references', sessionId: input.sessionId }).catch(() => undefined);
       const r = await this.postFallback(input.sessionId, customWorkRequest ? customWorkContact : undefined);
@@ -838,7 +933,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     const PRICING_KEYWORDS = ['pricing', 'price', 'cost', 'how much', 'fee', 'subscription', 'plan', 'plans', 'license', 'tier', 'package', 'charge', 'rate', 'offer', 'deal', 'discount', 'coupon'];
     const PRICING_CONTEXT = /pricing|price|plan|cost|discount|offer|deal|coupon|lifetime|subscription|tier|package/i;
     const isPricingQuery = isSubstantiveQuestion && PRICING_KEYWORDS.some((k) => safeVisitorMessage.toLowerCase().includes(k));
-    const wantsPricing = isSubstantiveQuestion && (isPricingQuery || PRICING_CONTEXT.test(priorContext));
+    const wantsPricing = !appWorkspace && isSubstantiveQuestion && (isPricingQuery || PRICING_CONTEXT.test(priorContext));
     const PRICE_PATTERN = /\$[\d,.]+|€[\d,.]+|£[\d,.]+|[\d,.]+\s*(USD|EUR|GBP)|regular license|extended license|\bplan\b|\btier\b|pricing|\bprice\b|\/mo\b|\/month\b|\/year\b/i;
     const scopedDocs = alwaysOn.filter((e) => e.entryType === 'documentation');
     const hasPricingInKb =
@@ -897,6 +992,13 @@ export class LivechatAgent implements IAgent, OnModuleInit {
         }
       }
     }
+
+    // Signed-in workspace rules. Injected regardless of the prompt template
+    // (operators can replace the default system prompt), so an in-app visitor
+    // never gets marketing pricing or a pre-sales deflection.
+    const appWorkspaceBlock = appWorkspace
+      ? `\n\n## Workspace Context (visitor is signed in)\nThe visitor is signed in at ${appWorkspace.origin}${appWorkspace.name ? ` in the "${appWorkspace.name}" workspace` : ''} (workspace slug: ${appWorkspace.slug})${appWorkspace.page ? `, currently on the ${appWorkspace.page} page` : ''}. They are an existing customer, not a pre-sales visitor.\nRules:\n- For plan, billing, subscription, payment, seat and upgrade questions, tell them to open Settings → Billing in their workspace — it shows their current plan, usage and upgrade options. Never quote a marketing plan price as if it were their current plan, and never answer "I don't have that detail confirmed".\n- Product and how-to questions: answer from the Knowledge Base and refer to the page they are on.\n- Do not show trial or sign-up CTAs, and never ask for a purchase code — they are already signed in.\n- If they tap or type "pricing" or "plans" without detail while inside the app, assume they mean their workspace plan.\n`
+      : '';
 
     // Public resource pages (roadmap, changelog, docs, API reference, status,
     // app downloads). A taskip.net visitor asked about the roadmap, the KB had
@@ -1063,7 +1165,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `\n\n## Multi-Part Question (this turn)\nThe visitor sent ${questionParts.length} separate questions in one message. Answer EVERY one of them — silently skipping a question is the failure mode this block exists to prevent.\nTheir questions, in order:\n${questionParts.map((p, i) => `${i + 1}. ${p.length > 220 ? `${p.slice(0, 220)}…` : p}`).join('\n')}\nRules:\n- Reply as numbered points that mirror their numbering, one short paragraph each (2-4 sentences). Put each point on its own line.\n- Answer in their order, and cover every question in their message — including any beyond the list above.\n- For each point say what ships today versus what needs custom development. Never present a roadmap item as available now.\n- If our knowledge is missing a point, say so in that point only ("that one needs custom development / the team can confirm") and continue. Never drop the point, never stop after the first.\n- Where their message groups questions under headings, keep those groupings instead of renumbering from scratch.\n- One short closing line at most. No preamble, no summary of what you just said.\n`
       : '';
 
-    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + siteLinksBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
+    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + appWorkspaceBlock + customWorkBlock + pagePricingBlock + siteLinksBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
 
     // Per-site LLM override beats the agent-level config.
     const baseLlmOpts = agentLlmOpts(config);
@@ -1181,6 +1283,19 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     if (disclosureReplacement) {
       this.logger.warn(`session ${input.sessionId}: AI disclosure detected in draft — replaced with safe deflection`);
       draft = disclosureReplacement;
+    }
+
+    // In-app billing backstop: a bare "Pricing" tap inside a workspace must
+    // never return marketing prices or the pre-sales deflection. Settings →
+    // Billing is where the current plan and upgrade options live.
+    if (workspaceBillingAsk) {
+      const hasBillingPath = /settings\s*(?:→|->|>|›)\s*billing|\bbilling\s+(?:page|section|settings|tab)\b/i.test(draft);
+      const wrongPricing =
+        /I don'?t have (?:that|this) (?:detail|information) confirmed|our team can follow up|[$€£]\s?\d|\bper\s+(?:month|seat|user)\b|\/\s*(?:mo|month|seat|user)\b/i.test(draft);
+      if (!hasBillingPath || wrongPricing) {
+        this.logger.log(`session ${input.sessionId}: in-app pricing ask — pointing to workspace billing`);
+        draft = `You can see your current plan, usage and upgrade options under Settings → Billing in your workspace. If you need a hand choosing a plan, our team can help.`;
+      }
     }
 
     // Customisation handoff backstop: when the visitor raised custom work, the
