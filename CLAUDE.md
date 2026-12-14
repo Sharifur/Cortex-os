@@ -247,3 +247,26 @@
 - Diagnosed live over SSH: `docker inspect` showed `exited exit=1 oom=false`; logs showed the Redis MISCONF ReplyErrors from `bzpopmin` on `bull:agent-followup`, `correction-analysis`, `approval-sweep`, `task-sweep`.
 - Migrations DO run on boot (`runMigrations()` behind `RUN_MIGRATIONS_ON_BOOT`), so migration 0099 applies on the next redeploy.
 - Follow-ups: rotate the root password shared during the incident and switch to key-only SSH; the disk (72 GB, 70% used) will need pruning or resizing again — old images are the main grower.
+
+## Sprint 12 — Truthful answers about public pages
+**Status:** COMPLETE
+**Started:** 2026-12-14
+**Closed:** 2026-12-14
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-021 | Never deny a public page exists | DONE | HIGH | ~40k | A taskip.net visitor asked "Do you have a roadmap of the things that you're developing/going to create?" and the bot answered "We don't publish a public roadmap, but upcoming features are shared with Agency Pro users first through early feature access on the dashboard." The visitor replied with **https://roadmap.taskip.net/** — the link sits in taskip.net's own footer, so the bot contradicted a public page and invented an early-access programme. Root cause: the roadmap/changelog/docs/status/download links are navigation, not Knowledge Base entries, and the only uncertainty rule ("if you don't have enough information…") still permits a confident negative; grounding only checks URLs and figures, so "we don't publish X" passed. Fix: `LivechatSiteLinksService` reads the resource links out of the site's own home-page nav (roadmap, changelog, docs, API docs, status, apps), resolves relative URLs, ignores off-site noise (app stores are the only external links kept), caches per origin in Redis (24h fresh, 7-day TTL, 6h retry after an empty map; never throws, 6s budget). Resource turns get a `## Public Pages` block with the exact links and a rule never to claim a listed page doesn't exist; when no link is found, a no-link block requires an honest "team can share it" answer and forbids guessing. The default prompt gains two scope rules: missing KB knowledge is not proof of absence, and roadmap/planned-feature/early-access claims are banned unless the context states them. Deterministic backstop `rewriteExistenceDenials()` replaces a denial sentence with the real link when the nav has it ("Our roadmap is public here: …"), or with an honest "I don't have that link confirmed" line when it doesn't; an explicit KB denial is respected only when no live link contradicts it. Site links are passed to `groundingCheck` so the injected URL is verifiable. Verified against taskip.net: extraction returns Docs, API Docs, Download Apps, Roadmap, Changelog and Status from the live nav. |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~40k total
+
+### Notes
+- Link discovery: `apps/api/src/modules/agents/livechat/livechat-site-links.service.ts` (`extractResourceLinks`, `getForSite`).
+- Prompt + backstop: `apps/api/src/modules/agents/livechat/agent.ts` (`RESOURCE_LINK_PATTERN`, `siteLinksBlock`, `rewriteExistenceDenials`, `kbExplicitlyDeniesResource`).
+- No migration: the map is derived and cached in Redis.
+- Injectable in `livechat.module.ts`; nothing to configure per site. The homepage is read from `livechat_sites.origin`, so a site whose nav is JS-only (links not in the HTML) gets the honest no-link path rather than a wrong answer.
+- Content follow-up: operators can still add roadmap/changelog facts to the KB if they want the bot to describe what is on them; the link itself is now found automatically.
+

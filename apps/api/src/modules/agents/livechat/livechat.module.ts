@@ -26,6 +26,7 @@ import { LivechatEscalationService } from './livechat-escalation.service';
 import { LivechatKbGuardrailService } from './livechat-kb-guardrail.service';
 import { LivechatMetricsService } from './livechat-metrics.service';
 import { LivechatPricingService } from './livechat-pricing.service';
+import { LivechatSiteLinksService } from './livechat-site-links.service';
 import { LivechatInactivityService } from './livechat-inactivity.service';
 import { SesModule } from '../../ses/ses.module';
 import { SettingsModule } from '../../settings/settings.module';
@@ -53,6 +54,7 @@ import { PurchaseVerifyService } from '../purchase-verify/purchase-verify.servic
     LivechatKbGuardrailService,
     LivechatMetricsService,
     LivechatPricingService,
+    LivechatSiteLinksService,
     LivechatInactivityService,
     PurchaseVerifyService,
   ],
