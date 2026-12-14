@@ -14,6 +14,7 @@ import { LivechatIntentService, type VisitorIntent } from './livechat-intent.ser
 import { LivechatEscalationService } from './livechat-escalation.service';
 import { LivechatKbGuardrailService } from './livechat-kb-guardrail.service';
 import { LivechatPricingService, type PricingSnapshot } from './livechat-pricing.service';
+import { LivechatSiteLinksService, type SiteResourceKind, type SiteResourceLink } from './livechat-site-links.service';
 import { PushService } from '../../push/push.service';
 import { SettingsService } from '../../settings/settings.service';
 import type {
@@ -106,6 +107,57 @@ function normalizeWhatsAppNumber(raw: string | null | undefined): string {
   if (/^0\d{10}$/.test(withoutPrefix)) return `+880${withoutPrefix.slice(1)}`;
   return `+${withoutPrefix}`;
 }
+
+/**
+ * Turns that ask about one of the site's own public pages. These pages are not
+ * KB entries — they live in the site navigation — so the bot has to be given
+ * the links explicitly and told not to invent their absence.
+ */
+const RESOURCE_LINK_PATTERN = new RegExp(
+  [
+    String.raw`road\s*map`,
+    String.raw`change\s*log|change-log`,
+    String.raw`release\s*notes?`,
+    String.raw`what'?s\s+new`,
+    String.raw`status\s*page|\buptime\b`,
+    String.raw`api\s*(?:docs?|reference|documentation)`,
+    String.raw`public\s+api|developer\s+docs?`,
+    String.raw`documentation|\bdocs?\b`,
+    String.raw`download`,
+    String.raw`mobile\s+app|desktop\s+apps?|app\s+store|google\s+play|\bios\b|\bandroid\b`,
+    String.raw`feature\s+requests?`,
+    String.raw`planned\s+features?|upcoming\s+features?|what\s+we'?re\s+building|product\s+plans?`,
+  ].join('|'),
+  'i',
+);
+
+/** Names used when rewriting a denial into an honest sentence. */
+const RESOURCE_TERMS: Record<SiteResourceKind, string> = {
+  roadmap: 'roadmap',
+  changelog: 'changelog',
+  docs: 'documentation',
+  api: 'API documentation',
+  status: 'status page',
+  download: 'download page',
+};
+
+/** Resource nouns, most specific first, for detecting a denial sentence. */
+const RESOURCE_NOUN_RULES: { kind: SiteResourceKind; pattern: RegExp }[] = [
+  { kind: 'changelog', pattern: /change\s*log|release\s*notes?|what'?s\s*new/i },
+  { kind: 'api', pattern: /\bapi\b[^.!?]{0,8}(?:docs?|documentation|reference)|\b(?:docs?|documentation|reference)\b[^.!?]{0,8}\bapi\b|\bpublic\s+api\b|\bdeveloper\s+docs?\b/i },
+  { kind: 'docs', pattern: /\b(?:docs?|documentation|knowledge\s*base|help\s*center)\b/i },
+  { kind: 'status', pattern: /\bstatus\s*(?:page)?\b|\buptime\b/i },
+  { kind: 'download', pattern: /\b(?:downloads?|desktop\s+apps?|mobile\s+app|app\s+store|google\s+play|\bios\b|\bandroid\b)\b/i },
+  { kind: 'roadmap', pattern: /\broad\s*map\b|\bplanned\s+features?\b|\bupcoming\s+features?\b|\bwhat\s+we'?re\s+building\b|\bproduct\s+plans?\b/i },
+];
+
+/**
+ * A confident "we don't have / don't publish / there is no …" sentence. Missing
+ * knowledge is not evidence of absence, and this exact pattern produced the
+ * taskip.net reply "We don't publish a public roadmap" while the site footer
+ * linked to https://roadmap.taskip.net/.
+ */
+const EXISTENCE_DENIAL = /(?:\b(?:we|our team|our company|there)\b[^.!?]{0,80}\b(?:don'?t|do not|doesn'?t|does not|didn'?t|never|no|not|isn'?t|aren'?t)\b[^.!?]{0,80}\b(?:publish|have|offer|provide|maintain|run|share|keep|host|exist|available)\b)|(?:\b(?:there(?:'s| is| are)\s+no|we\s+have\s+no|we\s+don'?t\s+have|we\s+do\s+not\s+have|no\s+public)\b)/i;
 
 interface BusinessHoursConfig {
   enabled: boolean;
@@ -445,6 +497,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     private escalation: LivechatEscalationService,
     private kbGuardrail: LivechatKbGuardrailService,
     private pricing: LivechatPricingService,
+    private siteLinks: LivechatSiteLinksService,
     private push: PushService,
     private settings: SettingsService,
   ) {}
@@ -845,6 +898,32 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       }
     }
 
+    // Public resource pages (roadmap, changelog, docs, API reference, status,
+    // app downloads). A taskip.net visitor asked about the roadmap, the KB had
+    // no entry, and the bot answered "We don't publish a public roadmap" while
+    // the site footer linked to https://roadmap.taskip.net/. The links are read
+    // from the site's own navigation, cached per origin, and only fetched on
+    // turns that ask about one of these pages.
+    const wantsResourceLinks =
+      isSubstantiveQuestion &&
+      (RESOURCE_LINK_PATTERN.test(safeVisitorMessage) || RESOURCE_LINK_PATTERN.test(priorContext));
+    let siteLinks: SiteResourceLink[] = [];
+    let siteLinksText: string | null = null;
+    let siteLinksBlock = '';
+    if (wantsResourceLinks && site) {
+      const snapshot = await this.siteLinks.getForSite(site.origin).catch(() => null);
+      siteLinks = snapshot?.links ?? [];
+      if (siteLinks.length) {
+        const ageHours = snapshot ? Math.max(0, Math.round((Date.now() - Date.parse(snapshot.fetchedAt)) / 3_600_000)) : 0;
+        siteLinksText = siteLinks.map((l) => `${l.label}: ${l.url}`).join('\n');
+        this.logger.log(`session ${input.sessionId}: injected ${siteLinks.length} public page link(s) from ${site.origin} (cached ${ageHours}h ago)`);
+        siteLinksBlock = `\n\n## Public Pages (verified from ${site.origin} navigation ${ageHours}h ago)\n${siteLinksText}\n\nPublic-page rules:\n- These pages are public and live. When the visitor asks about one of them, give its exact URL from the list above.\n- Never say we don't have, don't publish or don't offer a page listed above.\n- If the visitor asks about a public page that is NOT listed above, do not claim it does not exist. Say you don't have that link handy and the team can share it.\n- Never invent what is planned, which plan gets features first, or an early-access programme unless it is written in the Knowledge Base or above.`;
+      } else {
+        this.logger.log(`session ${input.sessionId}: resource question but no public links found on ${site.origin}`);
+        siteLinksBlock = `\n\n## Public Pages (this turn)\nThe visitor is asking about one of our public resources (roadmap, changelog, documentation, API docs, status page, or apps). No verified link is available right now.\nRules:\n- Do NOT claim we don't have or don't publish it. A missing link in your notes is not evidence that the page does not exist.\n- Say you don't have that link confirmed and the team can share it. Never invent a URL.\n- Do not guess what is planned or who gets early access.`;
+      }
+    }
+
     const kbBlock = this.kb.buildKbPromptBlock({
       voiceProfile: alwaysOn.find((e) => e.entryType === 'voice_profile') ?? null,
       facts: alwaysOn.filter((e) => e.entryType === 'fact'),
@@ -903,6 +982,8 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       `- You only answer questions about ${productLabel}: its features, pricing, tech stack, team, policies, and use cases.`,
       `- If the visitor asks about any other company, competitor, unrelated product, or off-topic subject (politics, personal advice, coding help unrelated to our product, etc.), respond with: "I can only help with ${productLabel}-related questions — is there something specific about our product I can answer?" Do not answer the off-topic question at all.`,
       `- If you don't have enough information to answer an on-topic question, say "I don't have that detail right now — our team will follow up." Do NOT make up or guess facts not present in the Knowledge Base below.`,
+      `- Never claim we don't have, don't offer, don't publish or don't support something just because it is missing from the Knowledge Base. Missing knowledge is not proof of absence. If you cannot find a detail, say you don't have it confirmed and the team can follow up — do not invent a negative answer.`,
+      `- Never describe our roadmap, planned features, early-access programmes or who gets features first unless the Knowledge Base or Public Pages block states it. Do not guess what is planned.`,
       `- If you have partial information about a topic, share what you do know and flag the gap: "I know X, but I'm not sure about Y — our team can confirm."`,
       `- Custom project pricing: never invent a price range or estimate for a custom build. Quote only published starting prices from the Knowledge Base, state that the final quote depends on scope, and point to the sales/contact path (book a call or email).`,
       `- Never ask the visitor for a purchase code, licence key, order number or invoice. You cannot verify them, and a visitor still evaluating the product has none — asking reads as a dead end and loses the sale. Our setup docs describe the support-portal procedure for existing customers; that is not an answer to a pre-sales question. When something genuinely needs confirming, offer the sales path (a call, the contact form, or WhatsApp) and let the team check records.`,
@@ -982,7 +1063,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `\n\n## Multi-Part Question (this turn)\nThe visitor sent ${questionParts.length} separate questions in one message. Answer EVERY one of them — silently skipping a question is the failure mode this block exists to prevent.\nTheir questions, in order:\n${questionParts.map((p, i) => `${i + 1}. ${p.length > 220 ? `${p.slice(0, 220)}…` : p}`).join('\n')}\nRules:\n- Reply as numbered points that mirror their numbering, one short paragraph each (2-4 sentences). Put each point on its own line.\n- Answer in their order, and cover every question in their message — including any beyond the list above.\n- For each point say what ships today versus what needs custom development. Never present a roadmap item as available now.\n- If our knowledge is missing a point, say so in that point only ("that one needs custom development / the team can confirm") and continue. Never drop the point, never stop after the first.\n- Where their message groups questions under headings, keep those groupings instead of renumbering from scratch.\n- One short closing line at most. No preamble, no summary of what you just said.\n`
       : '';
 
-    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
+    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + customWorkBlock + pagePricingBlock + siteLinksBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
 
     // Per-site LLM override beats the agent-level config.
     const baseLlmOpts = agentLlmOpts(config);
@@ -1067,7 +1148,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     // The WhatsApp handoff contact is operator configuration rather than KB
     // content, so pass it through as verifiable context — otherwise the
     // grounding check would flag the very link the customisation rule requires.
-    const groundingExtras = [livePricingText, customWorkContact].filter(Boolean).join('\n');
+    const groundingExtras = [livePricingText, siteLinksText, customWorkContact].filter(Boolean).join('\n');
     const groundingResult = await this.groundingCheck(
       draft,
       references,
@@ -1120,6 +1201,23 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     if (codeCheck.dropped) {
       this.logger.warn(`session ${input.sessionId}: dropped ${codeCheck.dropped} sentence(s) asking for a purchase code`);
       draft = codeCheck.text || FALLBACK_REPLY;
+    }
+
+    // Existence backstop. Prompted not to, the model still answers a missing
+    // detail with a confident negative ("We don't publish a public roadmap").
+    // When the page exists in the site's own nav, hand over the real link;
+    // otherwise replace the denial with an honest "team can share it" line.
+    const existenceKbText = [
+      ...scopedReferences.map((e) => `${e.title} ${e.content}`),
+      ...scopedDocs.map((e) => `${e.title} ${e.content}`),
+      ...alwaysOn
+        .filter((e) => ['fact', 'product', 'service', 'offer', 'product_qa'].includes(e.entryType))
+        .map((e) => `${e.title} ${e.content}`),
+    ].join(' ').slice(0, 40_000);
+    const existenceCheck = this.rewriteExistenceDenials(draft, siteLinks, existenceKbText);
+    if (existenceCheck.rewrites) {
+      this.logger.warn(`session ${input.sessionId}: rewrote ${existenceCheck.rewrites} false "we don't have it" claim(s)`);
+      draft = existenceCheck.text || FALLBACK_REPLY;
     }
 
     if (customWorkRequest && !customWorkAlreadyGiven) {
@@ -1521,6 +1619,69 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       .join('\n')
       .trim();
     return { text, dropped: result.dropped };
+  }
+
+  /**
+   * Rewrite a false "we don't have it" sentence. When the site's own nav lists
+   * the page, substitute the real link; otherwise substitute an honest
+   * "team can share it" line. Explicit KB denials are left alone unless a live
+   * link contradicts them.
+   */
+  private rewriteExistenceDenials(
+    reply: string,
+    links: SiteResourceLink[],
+    kbText: string,
+  ): { text: string; rewrites: number } {
+    const linkByKind = new Map<SiteResourceKind, SiteResourceLink>();
+    for (const link of links) if (!linkByKind.has(link.kind)) linkByKind.set(link.kind, link);
+    const used = new Set<SiteResourceKind>();
+    let rewrites = 0;
+
+    const lines = reply.split('\n').map((line) => {
+      const kept = line
+        .split(/(?<=[.!?])\s+/)
+        .filter(Boolean)
+        .map((sentence) => {
+          if (!EXISTENCE_DENIAL.test(sentence)) return sentence;
+          const kind = RESOURCE_NOUN_RULES.find((rule) => rule.pattern.test(sentence))?.kind;
+          if (!kind) return sentence;
+          const link = linkByKind.get(kind);
+          if (!link && this.kbExplicitlyDeniesResource(kbText, kind)) return sentence;
+          rewrites++;
+          if (link) {
+            // The draft already carries the link: just remove the contradiction.
+            if (reply.includes(link.url) || used.has(kind)) return '';
+            used.add(kind);
+            return `Our ${RESOURCE_TERMS[kind]} is public here: ${link.url}.`;
+          }
+          return `I don't have that ${RESOURCE_TERMS[kind]} link confirmed in my notes — the team can share it with you.`;
+        })
+        .filter(Boolean)
+        .join(' ');
+      return kept;
+    });
+
+    const text = lines
+      .filter((line) => line.trim())
+      .join('\n')
+      // A dropped denial can leave its numbered marker behind.
+      .split('\n')
+      .filter((line) => !/^\s*\d{1,2}[.)]\s*$/.test(line))
+      .join('\n')
+      .trim();
+    return { text, rewrites };
+  }
+
+  /** True when a KB entry explicitly states the resource does not exist. */
+  private kbExplicitlyDeniesResource(kbText: string, kind: SiteResourceKind): boolean {
+    if (!kbText) return false;
+    const noun = RESOURCE_NOUN_RULES.find((rule) => rule.kind === kind)?.pattern;
+    if (!noun) return false;
+    const denial = new RegExp(
+      `\\b(?:no|not|don'?t|do not|doesn'?t|does not|never|without)\\b[^.!?]{0,40}(?:${noun.source})`,
+      'i',
+    );
+    return denial.test(kbText);
   }
 
   /**
