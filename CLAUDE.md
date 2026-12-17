@@ -291,4 +291,26 @@
 - No migration or config. Verified `app.taskip.net/aalbio/tasks` → workspace `aalbio`, name "AAL Biosciences Research", page `tasks`; `app.taskip.net/login` and `taskip.net/aalbio/tasks` → null.
 - Follow-up: if other workspace hosts (custom domains, path-based portals) should count, extend `detectAppWorkspace` or add a per-site app-origin config.
 
+## Sprint 14 — Correct in-app quotation settings path
+**Status:** COMPLETE
+**Started:** 2026-12-17
+**Closed:** 2026-12-17
+
+### Tickets
+
+| Ticket | Title | Status | Priority | Tokens | Description |
+|--------|-------|--------|----------|--------|-------------|
+| CX-023 | Point quotation-settings questions to Administrative → Settings → Quotation Settings | DONE | HIGH | ~20k | A visitor inside their workspace (app.taskip.net/aalbio/quotations/…) asked "how to change the theme colour of the quotation" and then "where i can find the settings". The bot invented "Settings → Branding" (and a per-quotation Branding/Design section). In Taskip the quotation defaults live under **Administrative → Settings → Quotation Settings** (template, theme colour, default notes/terms, prefix/numbering, reminders), and the app's search finds it for "Quotation Settings". Fix: the workspace context block now lists known in-app paths and forbids inventing menu/settings labels; `isQuotationSettingsQuestion()` detects quotation-setting questions (theme/colour/template/branding/notes/terms/prefix/numbering/reminder/settings) from the current message or a "where are the settings?" follow-up in a quotation thread, and injects a `## Quotation Settings Path` block with the exact path and search hint. A deterministic backstop replaces the draft when it lacks the exact path or contains a wrong settings path such as "Settings → Branding" (multi-part answers keep other points and get the path appended). Verified detection on the observed messages and that the path regex accepts only Administrative → Settings → Quotation Settings (Settings → Billing is not treated as wrong). |
+
+### Sprint Stats
+- Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+- Tokens: ~20k total
+
+### Notes
+- Detection + prompt/backstop: `apps/api/src/modules/agents/livechat/agent.ts` (`QUOTATION_SETTINGS_PATH`, `isQuotationSettingsQuestion`, `quotationSettingsBlock`, quotation-settings backstop after grounding).
+- Workspace context block now carries known in-app paths and the "never invent an app menu path" rule.
+- No migration or config. `nest build` and typecheck pass.
+- Verified message cases: "how to change the theme colour of the quotation" → true; follow-up "where i can find the settings" with a quotation thread → true; "how do I create a quotation?" and "how to change quotation status" → false.
+
+
 

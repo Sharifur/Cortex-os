@@ -193,6 +193,34 @@ export function detectAppWorkspace(
 }
 
 /**
+ * taskip.net's in-app quotation defaults live under Administrative → Settings
+ * → Quotation Settings, not "Settings → Branding". A visitor on a quotation
+ * page asked how to change the theme colour, then "where can I find the
+ * settings", and the bot invented "Settings → Branding" — so the exact path is
+ * injected and a deterministic backstop guarantees it is in the reply.
+ */
+const QUOTATION_SETTINGS_PATH = 'Administrative → Settings → Quotation Settings';
+const QUOTATION_PATH_RE = /administrative\s*(?:→|->|>|›)\s*settings\s*(?:→|->|>|›)\s*quotations?\s*settings?/i;
+const QUOTATION_WORD = /\bquot(?:e|es|ation|ations)\b/i;
+const QUOTATION_SETTINGS_TERMS = /\b(?:settings?|templates?|themes?|colou?rs?|branding|design|logos?|signatures?|prefix|number(?:ing|ing\s+format|ing\s+prefix)?|reminders?|default\s+notes?|notes?|terms|terms?\s*(?:&|and)\s*conditions|fonts?|watermarks?)\b/i;
+
+export function isQuotationSettingsQuestion(message: string, priorContext: string): boolean {
+  if (QUOTATION_WORD.test(message)) {
+    return /\bsettings?\b/i.test(message) || QUOTATION_SETTINGS_TERMS.test(message);
+  }
+  // Follow-up like "where can I find the settings?" in a quotation thread.
+  return (
+    /\bsettings?\b|\bwhere\b.*\bfind\b/i.test(message) &&
+    QUOTATION_WORD.test(priorContext) &&
+    (QUOTATION_SETTINGS_TERMS.test(priorContext) || /\bsettings?\b/i.test(priorContext))
+  );
+}
+
+function quotationSettingsReply(): string {
+  return `Open ${QUOTATION_SETTINGS_PATH} in your workspace — you can also search for "Quotation Settings" in the app. Quotation template, theme colour, default notes and the other quotation defaults are set there.`;
+}
+
+/**
  * Turns that ask about one of the site's own public pages. These pages are not
  * KB entries — they live in the site navigation — so the bot has to be given
  * the links explicitly and told not to invent their absence.
@@ -783,6 +811,12 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `${priorContext} ${safeVisitorMessage}`.trim().slice(0, 600)
       : safeVisitorMessage;
 
+    // Quotation defaults / template / theme-colour questions from inside the
+    // app. Includes the "where can I find the settings?" follow-up via the
+    // prior thread.
+    const quotationSettingsAsk =
+      !!appWorkspace && isQuotationSettingsQuestion(safeVisitorMessage, priorContext);
+
     const [alwaysOn, samples, blocklist, rejections, baseReferences, partReferences, recentMessages, recentPageviews, visitor, intentResult, customWorkWhatsappRaw] = await Promise.all([
       this.kb.getAlwaysOnContext(this.key, siteKey),
       this.kb.getWritingSamples(this.key, siteKey),
@@ -997,7 +1031,10 @@ export class LivechatAgent implements IAgent, OnModuleInit {
     // (operators can replace the default system prompt), so an in-app visitor
     // never gets marketing pricing or a pre-sales deflection.
     const appWorkspaceBlock = appWorkspace
-      ? `\n\n## Workspace Context (visitor is signed in)\nThe visitor is signed in at ${appWorkspace.origin}${appWorkspace.name ? ` in the "${appWorkspace.name}" workspace` : ''} (workspace slug: ${appWorkspace.slug})${appWorkspace.page ? `, currently on the ${appWorkspace.page} page` : ''}. They are an existing customer, not a pre-sales visitor.\nRules:\n- For plan, billing, subscription, payment, seat and upgrade questions, tell them to open Settings → Billing in their workspace — it shows their current plan, usage and upgrade options. Never quote a marketing plan price as if it were their current plan, and never answer "I don't have that detail confirmed".\n- Product and how-to questions: answer from the Knowledge Base and refer to the page they are on.\n- Do not show trial or sign-up CTAs, and never ask for a purchase code — they are already signed in.\n- If they tap or type "pricing" or "plans" without detail while inside the app, assume they mean their workspace plan.\n`
+      ? `\n\n## Workspace Context (visitor is signed in)\nThe visitor is signed in at ${appWorkspace.origin}${appWorkspace.name ? ` in the "${appWorkspace.name}" workspace` : ''} (workspace slug: ${appWorkspace.slug})${appWorkspace.page ? `, currently on the ${appWorkspace.page} page` : ''}. They are an existing customer, not a pre-sales visitor.\nKnown in-app paths (use these exact labels; never invent another menu or settings path):\n- Workspace plan, billing, seats and upgrades: Settings → Billing.\n- Quotation settings — default quotation template, theme colour, default notes/terms, quotation number prefix/format and reminders: ${QUOTATION_SETTINGS_PATH} (the app search also finds it for "Quotation Settings").\nRules:\n- For plan, billing, subscription, payment, seat and upgrade questions, tell them to open Settings → Billing in their workspace — it shows their current plan, usage and upgrade options. Never quote a marketing plan price as if it were their current plan, and never answer "I don't have that detail confirmed".\n- For product and how-to questions, answer from the Knowledge Base and refer to the page they are on. Never invent an in-app section such as "Settings → Branding".\n- Do not show trial or sign-up CTAs, and never ask for a purchase code — they are already signed in.\n- If they tap or type "pricing" or "plans" without detail while inside the app, assume they mean their workspace plan.\n`
+      : '';
+    const quotationSettingsBlock = quotationSettingsAsk
+      ? `\n\n## Quotation Settings Path (this turn)\nThe visitor is asking about quotation settings (template, theme colour, branding, default notes, numbering, reminders or where the settings live). The exact in-app path is ${QUOTATION_SETTINGS_PATH}. Tell them that path and that they can search for "Quotation Settings" in the app. Never suggest "Settings → Branding" or any other section for quotation settings.\n`
       : '';
 
     // Public resource pages (roadmap, changelog, docs, API reference, status,
@@ -1165,7 +1202,7 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       ? `\n\n## Multi-Part Question (this turn)\nThe visitor sent ${questionParts.length} separate questions in one message. Answer EVERY one of them — silently skipping a question is the failure mode this block exists to prevent.\nTheir questions, in order:\n${questionParts.map((p, i) => `${i + 1}. ${p.length > 220 ? `${p.slice(0, 220)}…` : p}`).join('\n')}\nRules:\n- Reply as numbered points that mirror their numbering, one short paragraph each (2-4 sentences). Put each point on its own line.\n- Answer in their order, and cover every question in their message — including any beyond the list above.\n- For each point say what ships today versus what needs custom development. Never present a roadmap item as available now.\n- If our knowledge is missing a point, say so in that point only ("that one needs custom development / the team can confirm") and continue. Never drop the point, never stop after the first.\n- Where their message groups questions under headings, keep those groupings instead of renumbering from scratch.\n- One short closing line at most. No preamble, no summary of what you just said.\n`
       : '';
 
-    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + appWorkspaceBlock + customWorkBlock + pagePricingBlock + siteLinksBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
+    const systemPrompt = (template?.system ?? defaultSystem) + topicRulesBlock + pagePinBlock + appWorkspaceBlock + quotationSettingsBlock + customWorkBlock + pagePricingBlock + siteLinksBlock + kbBlock + multiPartBlock + visitorBlock + intentBlock;
 
     // Per-site LLM override beats the agent-level config.
     const baseLlmOpts = agentLlmOpts(config);
@@ -1295,6 +1332,24 @@ export class LivechatAgent implements IAgent, OnModuleInit {
       if (!hasBillingPath || wrongPricing) {
         this.logger.log(`session ${input.sessionId}: in-app pricing ask — pointing to workspace billing`);
         draft = `You can see your current plan, usage and upgrade options under Settings → Billing in your workspace. If you need a hand choosing a plan, our team can help.`;
+      }
+    }
+
+    // Quotation-settings backstop: inside the app the quotation defaults live
+    // under Administrative → Settings → Quotation Settings. If the draft drops
+    // the path or invents "Settings → Branding", replace it with the real path.
+    if (quotationSettingsAsk) {
+      const hasPath = QUOTATION_PATH_RE.test(draft);
+      const wrongPathRe = /settings\s*(?:→|->|>|›)\s*(?!billing\b|quotations?\b)[A-Za-z][A-Za-z\s]{1,30}/i;
+      if (!hasPath || wrongPathRe.test(draft)) {
+        this.logger.log(`session ${input.sessionId}: quotation settings ask — correcting in-app path`);
+        if (isMultiPart) {
+          const cleaned = filterSentences(draft, (sentence) => wrongPathRe.test(sentence)).text;
+          const line = `You can find quotation settings under ${QUOTATION_SETTINGS_PATH} (or search for "Quotation Settings" in the app).`;
+          draft = cleaned ? `${cleaned} ${line}` : quotationSettingsReply();
+        } else {
+          draft = quotationSettingsReply();
+        }
       }
     }
 
